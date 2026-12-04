@@ -14,6 +14,7 @@ import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -69,12 +70,18 @@ final class Exporters {
             node.put("source", api.file + ":" + api.line);
             if (api.mapIn) {
                 ObjectNode request = fieldsNode(api.requestFields);
-                request.set("structure", schema(api.requestFields.values()));
+                request.put("rootArray", api.requestArrayDepth > 0);
+                request.put("rootArrayDepth", api.requestArrayDepth);
+                request.set("structure",
+                        schemaWithRoot(api.requestFields.values(), api.requestArrayDepth));
                 node.set("request", request);
             }
             if (api.mapOut) {
                 ObjectNode response = fieldsNode(api.responseFields);
-                response.set("structure", schema(api.responseFields.values()));
+                response.put("rootArray", api.responseArrayDepth > 0);
+                response.put("rootArrayDepth", api.responseArrayDepth);
+                response.set("structure",
+                        schemaWithRoot(api.responseFields.values(), api.responseArrayDepth));
                 node.set("response", response);
             }
         }
@@ -158,7 +165,8 @@ final class Exporters {
                         || "HEAD".equals(api.httpMethod));
                 if (bodyMethod) {
                     String schemaName = base + "Request";
-                    schemas.set(schemaName, schema(api.requestFields.values()));
+                    schemas.set(schemaName,
+                            schemaWithRoot(api.requestFields.values(), api.requestArrayDepth));
                     ObjectNode body = operation.putObject("requestBody");
                     body.put("required", true);
                     body.putObject("content").putObject("application/json")
@@ -166,6 +174,9 @@ final class Exporters {
                 } else {
                     ArrayNode parameters = operation.putArray("parameters");
                     for (MapPeek.FieldModel f : api.requestFields.values()) {
+                        if (f.name.contains("*")) {
+                            continue;
+                        }
                         ObjectNode p = parameters.addObject();
                         p.put("name", f.name);
                         p.put("in", "query");
@@ -187,7 +198,8 @@ final class Exporters {
             ok.put("description", "OK");
             if (api.mapOut) {
                 String schemaName = base + "Response";
-                schemas.set(schemaName, schema(api.responseFields.values()));
+                schemas.set(schemaName,
+                        schemaWithRoot(api.responseFields.values(), api.responseArrayDepth));
                 ok.putObject("content").putObject("application/json")
                         .set("schema", ref(schemaName));
             }
@@ -201,65 +213,118 @@ final class Exporters {
         return node;
     }
 
+    static final class SchemaNode {
+        String type;
+        String format;
+        String description;
+        String confidence;
+        String origin;
+        int arrayDepth;
+        LinkedHashMap<String, SchemaNode> children = new LinkedHashMap<>();
+        SchemaNode wildcard;
+    }
+
     static ObjectNode schema(Collection<MapPeek.FieldModel> fields) {
-        ObjectNode root = MAPPER.createObjectNode();
-        root.put("type", "object");
-        ObjectNode properties = root.putObject("properties");
+        return schemaWithRoot(fields, 0);
+    }
+
+    /** rootDepth>0 时把对象 Schema 包成 N 层 type=array，用于 List<DTO> / List<List<DTO>> */
+    static ObjectNode schemaWithRoot(Collection<MapPeek.FieldModel> fields, int rootDepth) {
+        SchemaNode root = new SchemaNode();
         for (MapPeek.FieldModel f : fields) {
+            SchemaNode current = root;
             String[] parts = f.name.split("\\.");
-            ObjectNode current = properties;
             for (int i = 0; i < parts.length; i++) {
                 String segment = parts[i];
-                boolean array = segment.endsWith("[]");
-                String part = array ? segment.substring(0, segment.length() - 2) : segment;
-                boolean leaf = i == parts.length - 1;
-                ObjectNode existing = current.has(part) ? (ObjectNode) current.get(part) : null;
-                if (existing == null) {
-                    existing = MAPPER.createObjectNode();
-                    current.set(part, existing);
+                int depth = 0;
+                while (segment.endsWith("[]")) {
+                    depth++;
+                    segment = segment.substring(0, segment.length() - 2);
                 }
-                if (array) {
-                    existing.put("type", "array");
-                    if (!existing.has("items")) {
-                        existing.putObject("items");
+                boolean leaf = i == parts.length - 1;
+                if ("*".equals(segment)) {
+                    if (current.wildcard == null) {
+                        current.wildcard = new SchemaNode();
                     }
-                    ObjectNode items = (ObjectNode) existing.get("items");
+                    current.wildcard.arrayDepth = Math.max(current.wildcard.arrayDepth, depth);
                     if (leaf) {
-                        items.put("type", "array".equals(f.type) ? "object" : f.type);
-                        if (f.format != null) {
-                            items.put("format", f.format);
-                        }
-                    } else {
-                        items.put("type", "object");
-                        if (!items.has("properties")) {
-                            items.putObject("properties");
-                        }
-                        current = (ObjectNode) items.get("properties");
+                        applyInfo(current.wildcard, f);
                     }
-                } else if (leaf) {
-                    if (!existing.has("properties")) {
-                        existing.put("type", f.type == null ? "object" : f.type);
-                        if (f.format != null) {
-                            existing.put("format", f.format);
-                        }
-                    }
-                    if (f.description != null && !existing.has("description")) {
-                        existing.put("description", f.description);
-                    }
-                    existing.put("x-confidence", f.confidence);
-                    existing.put("x-origin", f.origin);
+                    current = current.wildcard;
                 } else {
-                    if (!existing.has("type")) {
-                        existing.put("type", "object");
+                    SchemaNode child = current.children.computeIfAbsent(
+                            segment, k -> new SchemaNode());
+                    child.arrayDepth = Math.max(child.arrayDepth, depth);
+                    if (leaf) {
+                        applyInfo(child, f);
                     }
-                    if (!existing.has("properties")) {
-                        existing.putObject("properties");
-                    }
-                    current = (ObjectNode) existing.get("properties");
+                    current = child;
                 }
             }
         }
-        return root;
+        ObjectNode node = emitSchemaNode(root);
+        ObjectNode current = node;
+        for (int i = 0; i < rootDepth; i++) {
+            ObjectNode array = MAPPER.createObjectNode();
+            array.put("type", "array");
+            array.set("items", current);
+            current = array;
+        }
+        return current;
+    }
+
+    static void applyInfo(SchemaNode node, MapPeek.FieldModel f) {
+        if (f.type != null) {
+            node.type = f.type;
+        }
+        if (f.format != null) {
+            node.format = f.format;
+        }
+        if (f.description != null) {
+            node.description = f.description;
+        }
+        node.confidence = f.confidence;
+        node.origin = f.origin;
+    }
+
+    static ObjectNode emitSchemaNode(SchemaNode node) {
+        boolean hasChildren = !node.children.isEmpty() || node.wildcard != null;
+        String type = hasChildren ? "object"
+                : (node.type == null || "array".equals(node.type) ? "object" : node.type);
+        SchemaNode body = node;
+        ObjectNode object = MAPPER.createObjectNode();
+        object.put("type", type);
+        if (body.format != null) {
+            object.put("format", body.format);
+        }
+        if (body.description != null) {
+            object.put("description", body.description);
+        }
+        if (!body.children.isEmpty()) {
+            ObjectNode properties = object.putObject("properties");
+            for (Map.Entry<String, SchemaNode> e : body.children.entrySet()) {
+                properties.set(e.getKey(), emitSchemaNode(e.getValue()));
+            }
+        } else if ("object".equals(type)) {
+            object.putObject("properties");
+        }
+        if (body.wildcard != null) {
+            object.set("additionalProperties", emitSchemaNode(body.wildcard));
+        }
+        if (body.confidence != null) {
+            object.put("x-confidence", body.confidence);
+        }
+        if (body.origin != null) {
+            object.put("x-origin", body.origin);
+        }
+        ObjectNode current = object;
+        for (int i = 0; i < body.arrayDepth; i++) {
+            ObjectNode array = MAPPER.createObjectNode();
+            array.put("type", "array");
+            array.set("items", current);
+            current = array;
+        }
+        return current;
     }
 
     // ==================== Markdown ====================
@@ -280,13 +345,29 @@ final class Exporters {
             sb.append("来源：`").append(api.file).append(":").append(api.line).append("`\n\n");
             if (api.mapIn) {
                 sb.append("### 入参\n\n");
+                if (api.requestArrayDepth > 0) {
+                    sb.append("> 顶层为").append(arrayLabel(api.requestArrayDepth))
+                            .append("，以下为元素字段。\n\n");
+                }
                 appendTable(sb, api.requestFields);
             }
             if (api.mapOut) {
                 sb.append("### 出参\n\n");
+                if (api.responseArrayDepth > 0) {
+                    sb.append("> 顶层为").append(arrayLabel(api.responseArrayDepth))
+                            .append("，以下为元素字段。\n\n");
+                }
                 appendTable(sb, api.responseFields);
             }
         }
+        return sb.toString();
+    }
+
+    static String arrayLabel(int depth) {
+        if (depth <= 1) {
+            return "数组";
+        }
+        StringBuilder sb = new StringBuilder(depth).append(" 层嵌套数组");
         return sb.toString();
     }
 
@@ -374,6 +455,12 @@ final class Exporters {
                 String segment = parts[i];
                 boolean array = segment.endsWith("[]");
                 String name = array ? segment.substring(0, segment.length() - 2) : segment;
+                while (name.endsWith("[]")) {
+                    name = name.substring(0, name.length() - 2);
+                }
+                if ("*".equals(name)) {
+                    break; // 动态 key 无法生成 Java 字段
+                }
                 Node child = current.children.computeIfAbsent(name, k -> {
                     Node n = new Node();
                     n.name = k;

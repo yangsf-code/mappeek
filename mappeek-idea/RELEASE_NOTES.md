@@ -1,15 +1,23 @@
-# MapPeek <!-- version:begin -->0.1.1<!-- version:end --> 发布说明 / Release Notes
+# MapPeek <!-- version:begin -->0.1.4<!-- version:end --> 发布说明 / Release Notes
 
 ## 中文
 
-**版本**：<!-- version:begin -->0.1.1<!-- version:end -->（首次发布）　**发布日期**：2026-11-24　**兼容**：IntelliJ IDEA 2023.3 (233) 及以上
+**版本**：<!-- version:begin -->0.1.4<!-- version:end -->　**发布日期**：2026-12-04　**兼容**：IntelliJ IDEA 2023.3 (233) 及以上
 
 ### 一句话
 
 把 Java 接口里 `Map<String, Object>` 的入参、出参字段从源码里捞出来，在 IDE 内确认后一键导出
 JSON Schema 或 OpenAPI 3.0。
 
-### 本次新增
+### 本次升级
+
+<!-- upgrade:zh:begin -->
+- 移除弃用与内部 API 调用，适配 IntelliJ IDEA 2026.x，插件验证器结果 Compatible（0 弃用 / 0 内部 API）
+- 修复扫描时报「插件安装目录下缺少 lib/mappeek.jar」的问题，改为多路径定位，兼容 zip 分发包与自定义插件目录
+- 兼容 Java 20+，改用 URI 解析插件路径，去掉已弃用的 URL 构造器
+<!-- upgrade:zh:end -->
+
+### 功能总览
 
 - **Map 字段识别**：支持 `map.put` 字面量、常量 key、`Map.of`，可识别嵌套 Map 与 `List<Map>`
 - **MyBatis 支持**：解析 `@Select` 注解与 XML mapper 中的列别名，支持 `<resultMap>` 的 property
@@ -44,14 +52,22 @@ JSON Schema 或 OpenAPI 3.0。
 
 ## English
 
-**Version**: <!-- version:begin -->0.1.1<!-- version:end --> (first release)　**Released**: 2026-11-24　**Requires**: IntelliJ IDEA 2023.3 (233) or later
+**Version**: <!-- version:begin -->0.1.4<!-- version:end -->　**Released**: 2026-12-04　**Requires**: IntelliJ IDEA 2023.3 (233) or later
 
 ### In one sentence
 
 Extract the request and response fields of `Map<String, Object>` endpoints from source code, confirm them
 inside the IDE, and export JSON Schema or OpenAPI 3.0 in one click.
 
-### What's new
+### What's changed in <!-- version:begin -->0.1.4<!-- version:end -->
+
+<!-- upgrade:en:begin -->
+- Removed deprecated and internal API usages; compatible with IntelliJ IDEA 2026.x (Plugin Verifier: Compatible, 0 deprecated / 0 internal API)
+- Fixed "lib/mappeek.jar is missing from the plugin directory" on scan by resolving the core jar from multiple locations, including zip distributions and custom plugin directories
+- Compatible with Java 20+: plugin paths are parsed with URI instead of the deprecated URL constructor
+<!-- upgrade:en:end -->
+
+### Feature overview
 
 - **Map field detection**: `map.put` literals, constant keys and `Map.of`, including nested Maps and `List<Map>`
 - **MyBatis support**: resolves column aliases from `@Select` annotations and XML mappers, including `<resultMap>` properties
@@ -86,10 +102,16 @@ Search for **MapPeek** in `Settings` → `Plugins`, or download the zip from the
 
 ## Marketplace 更新说明（可直接粘贴） / Marketplace changelog (ready to paste)
 
+<!-- changelog:marketplace:begin -->
 **中文**
 
-- 首次发布：识别 `Map` 入参与出参字段，工具窗口内编辑说明并实时预览，一键导出 JSON Schema / OpenAPI 3.0
+- 移除弃用与内部 API 调用，适配 IntelliJ IDEA 2026.x，插件验证器结果 Compatible（0 弃用 / 0 内部 API）
+- 修复扫描时报「插件安装目录下缺少 lib/mappeek.jar」的问题，改为多路径定位，兼容 zip 分发包与自定义插件目录
+- 兼容 Java 20+，改用 URI 解析插件路径，去掉已弃用的 URL 构造器
 
 **English**
 
-- First release: Map request/response field detection, in-IDE editing with live preview, one-click JSON Schema / OpenAPI 3.0 export
+- Removed deprecated and internal API usages; compatible with IntelliJ IDEA 2026.x (Plugin Verifier: Compatible, 0 deprecated / 0 internal API)
+- Fixed "lib/mappeek.jar is missing from the plugin directory" on scan by resolving the core jar from multiple locations, including zip distributions and custom plugin directories
+- Compatible with Java 20+: plugin paths are parsed with URI instead of the deprecated URL constructor
+<!-- changelog:marketplace:end -->

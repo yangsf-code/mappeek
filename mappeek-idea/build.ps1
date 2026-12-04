@@ -44,6 +44,23 @@ $authorName = $props["author.name"]
 $authorEmail = $props["author.email"]
 $authorUrl = $props["author.url"]
 
+# 收集 changelog 条目：changelog.{lang}.1, changelog.{lang}.2... 按顺序直到不存在
+function Get-ChangelogEntries {
+    param([string]$Prefix)
+    $list = @()
+    $i = 1
+    while ($props.ContainsKey("$Prefix.$i")) {
+        $list += $props["$Prefix.$i"]
+        $i++
+    }
+    return $list
+}
+$zhTitle     = $props["changelog.zh.title"]
+$zhEntries   = Get-ChangelogEntries "changelog.zh"
+$enTitle     = $props["changelog.en.title"]
+$enEntries   = Get-ChangelogEntries "changelog.en"
+$releaseDate = $props["release.date"]
+
 & $javac -encoding UTF-8 --release $javaRelease -cp "$IdeaHome\lib\*;$IdeaHome\plugins\java\lib\*" -d $classes (Get-ChildItem (Join-Path $root "src\main\java") -Recurse -Filter *.java | ForEach-Object { $_.FullName })
 if ($LASTEXITCODE -ne 0) { throw "编译失败" }
 
@@ -59,12 +76,44 @@ $xmlText = [regex]::Replace($xmlText, "<version>.*?</version>", "<version>$plugi
 $xmlText = [regex]::Replace($xmlText, "<idea-version[^>]*/>", "<idea-version since-build=`"$sinceBuild`"/>", $singleline)
 $xmlText = [regex]::Replace($xmlText, "<b>\d+(?:\.\d+)+</b>", "<b>$pluginVersion</b>", $singleline)
 $xmlText = [regex]::Replace($xmlText, "<vendor[^>]*>.*?</vendor>", $vendor, $singleline)
+
+# plugin.xml：change-notes 整块替换（含中英文条目列表）
+$zhLi = ($zhEntries | ForEach-Object { "            <li>$_</li>" }) -join "`n"
+$enLi = ($enEntries | ForEach-Object { "            <li>$_</li>" }) -join "`n"
+$changelogBlock = "        <!-- changelog:begin -->`n        $zhTitle`n        <ul>`n$zhLi`n        </ul>`n        <p><b>English</b></p>`n        $enTitle`n        <ul>`n$enLi`n        </ul>`n        <!-- changelog:end -->"
+$xmlText = [regex]::Replace($xmlText, "(?s)<!-- changelog:begin -->.*?<!-- changelog:end -->", [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $changelogBlock })
+
 [System.IO.File]::WriteAllText($pluginXmlPath, $xmlText, $utf8)
+
+# FieldsPanel.java：同步版本号常量，避免运行时通过 internal API 获取版本
+$fieldsPanelPath = Join-Path $root "src\main\java\mappeek\idea\FieldsPanel.java"
+$fieldsPanelText = [System.IO.File]::ReadAllText($fieldsPanelPath, [System.Text.Encoding]::UTF8)
+$fieldsPanelText = [regex]::Replace($fieldsPanelText, 'PLUGIN_VERSION = ".*?"', "PLUGIN_VERSION = `"$pluginVersion`"")
+[System.IO.File]::WriteAllText($fieldsPanelPath, $fieldsPanelText, $utf8)
 
 # RELEASE_NOTES.md：用 HTML 注释标记版本号，页面上不显示注释
 $notesPath = Join-Path $root "RELEASE_NOTES.md"
 $notes = [System.IO.File]::ReadAllText($notesPath, [System.Text.Encoding]::UTF8)
 $notes = [regex]::Replace($notes, "(?s)<!-- version:begin -->.*?<!-- version:end -->", "<!-- version:begin -->$pluginVersion<!-- version:end -->")
+
+# RELEASE_NOTES.md：Marketplace 粘贴段整块替换（Markdown 列表）
+$zhMd = ($zhEntries | ForEach-Object { "- $_" }) -join "`n"
+$enMd = ($enEntries | ForEach-Object { "- $_" }) -join "`n"
+$marketplaceBlock = "<!-- changelog:marketplace:begin -->`n**中文**`n`n$zhMd`n`n**English**`n`n$enMd`n<!-- changelog:marketplace:end -->"
+$notes = [regex]::Replace($notes, "(?s)<!-- changelog:marketplace:begin -->.*?<!-- changelog:marketplace:end -->", [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $marketplaceBlock })
+
+# RELEASE_NOTES.md：中英文升级说明段整块替换（与 plugin.xml change-notes 同一来源）
+$zhUpgradeBlock = "<!-- upgrade:zh:begin -->`n$zhMd`n<!-- upgrade:zh:end -->"
+$enUpgradeBlock = "<!-- upgrade:en:begin -->`n$enMd`n<!-- upgrade:en:end -->"
+$notes = [regex]::Replace($notes, "(?s)<!-- upgrade:zh:begin -->.*?<!-- upgrade:zh:end -->", [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $zhUpgradeBlock })
+$notes = [regex]::Replace($notes, "(?s)<!-- upgrade:en:begin -->.*?<!-- upgrade:en:end -->", [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $enUpgradeBlock })
+
+# RELEASE_NOTES.md：同步发布日期（中英文两行）
+if ($releaseDate) {
+    $notes = [regex]::Replace($notes, "(\*\*发布日期\*\*：\s*)\d{4}-\d{2}-\d{2}", [System.Text.RegularExpressions.MatchEvaluator]{ param($m) return $m.Groups[1].Value + $releaseDate })
+    $notes = [regex]::Replace($notes, "(\*\*Released\*\*:\s*)\d{4}-\d{2}-\d{2}", [System.Text.RegularExpressions.MatchEvaluator]{ param($m) return $m.Groups[1].Value + $releaseDate })
+}
+
 [System.IO.File]::WriteAllText($notesPath, $notes, $utf8)
 
 # README：作者段，以及 Marketplace 插件 ID

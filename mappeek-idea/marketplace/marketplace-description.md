@@ -8,7 +8,7 @@
 | 项 | 填写内容 |
 |---|---|
 | 插件名称 | MapPeek |
-| 版本 | 0.1.1 |
+| 版本 | 0.1.2 |
 | 分类 | Developer Tools → Code Tools |
 | 标签 | `map`、`openapi`、`swagger`、`apifox`、`mybatis`、`json schema`、`api documentation` |
 | 许可证 | MIT |

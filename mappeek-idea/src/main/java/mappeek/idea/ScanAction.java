@@ -1,7 +1,5 @@
 package mappeek.idea;
 
-import com.intellij.ide.plugins.IdeaPluginDescriptor;
-import com.intellij.ide.plugins.PluginManagerCore;
 import com.intellij.notification.NotificationGroupManager;
 import com.intellij.notification.NotificationType;
 import com.intellij.openapi.actionSystem.AnAction;
@@ -15,6 +13,7 @@ import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.openapi.progress.ProgressManager;
 import com.intellij.openapi.progress.Task;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.project.ProjectUtil;
 import com.intellij.openapi.projectRoots.Sdk;
 import com.intellij.openapi.roots.ProjectRootManager;
 import com.intellij.openapi.vfs.LocalFileSystem;
@@ -22,7 +21,6 @@ import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.openapi.wm.ToolWindow;
 import com.intellij.openapi.wm.ToolWindowManager;
 import com.intellij.ui.content.ContentManager;
-import com.intellij.openapi.extensions.PluginId;
 import com.intellij.psi.PsiClass;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiFile;
@@ -124,7 +122,7 @@ public class ScanAction extends AnAction {
         if (outDir != null) {
             PENDING.put(project, outDir);
         }
-        ToolWindow window = ToolWindowManager.getInstance(project).getToolWindow("MapPeek");
+        ToolWindow window = project.getService(ToolWindowManager.class).getToolWindow("MapPeek");
         if (window == null) {
             return;
         }
@@ -161,6 +159,54 @@ public class ScanAction extends AnAction {
     /** 按显式参数执行一次扫描，供工具窗口重新生成时复用 */
     static RunResult runRaw(Project project, String src, String resolve, String only,
                             String level, Path outDir) throws IOException, InterruptedException {
+        return runRaw(project, src, resolve, only, level, outDir,
+                outDir.resolve("mappeek-edit.csv"));
+    }
+
+    /**
+     * 解析范围除了项目根，还加入项目根之外的模块内容根和当前打开文件所在目录，
+     * 避免 service 实现位于关联模块/外部目录时扫描不到。
+     */
+    private static List<String> resolveRoots(Project project, String base) {
+        java.util.LinkedHashSet<String> roots = new java.util.LinkedHashSet<>();
+        if (base != null && !base.isBlank()) {
+            roots.add(base);
+        }
+        try {
+            for (VirtualFile root : project.getService(ProjectRootManager.class).getContentRoots()) {
+                addResolveRoot(roots, root, base);
+            }
+            for (VirtualFile file : project.getService(FileEditorManager.class).getOpenFiles()) {
+                addResolveRoot(roots, file.isDirectory() ? file : file.getParent(), base);
+            }
+        } catch (Throwable ignored) {
+            // 项目未初始化完整时保持项目根即可
+        }
+        return new ArrayList<>(roots);
+    }
+
+    private static void addResolveRoot(java.util.Set<String> roots, VirtualFile vf, String base) {
+        if (vf == null || !vf.isInLocalFileSystem()) {
+            return;
+        }
+        String path = vf.getPath();
+        if (path == null || path.isBlank()) {
+            return;
+        }
+        if (base != null && !base.isBlank()) {
+            Path b = Paths.get(base).toAbsolutePath().normalize();
+            Path p = Paths.get(path).toAbsolutePath().normalize();
+            if (p.startsWith(b)) {
+                return;
+            }
+        }
+        roots.add(path);
+    }
+
+    /** 指定 overrides 文件的扫描：重新获取参数时用一份去掉删除标记的副本，让扫描结果复活被删字段 */
+    static RunResult runRaw(Project project, String src, String resolve, String only,
+                            String level, Path outDir, Path overrides)
+            throws IOException, InterruptedException {
         Path jar = locateJar();
         if (jar == null) {
             throw new IOException(I18n.t("lib/mappeek.jar is missing from the plugin directory; "
@@ -181,22 +227,24 @@ public class ScanAction extends AnAction {
         cmd.add(jar.toString());
         cmd.add("--src");
         cmd.add(src);
-        cmd.add("--resolve");
-        cmd.add(resolve);
+        for (String root : resolveRoots(project, resolve)) {
+            cmd.add("--resolve");
+            cmd.add(root);
+        }
         cmd.add("--out");
         cmd.add(outDir.toString());
         cmd.add("--level");
         cmd.add(level);
         cmd.add("--format");
-        cmd.add(src.endsWith(".java") ? "openapi,md,dto" : "openapi,md");
+        cmd.add(src.endsWith(".java") ? "openapi,md,dto,report" : "openapi,md,report");
         if (only != null && !only.isBlank()) {
             cmd.add("--only");
             cmd.add(only);
         }
-        Path overrides = outDir.resolve("mappeek-edit.csv");
-        if (Files.isRegularFile(overrides)) {
+        Path overridesFile = overrides;
+        if (overridesFile != null && Files.isRegularFile(overridesFile)) {
             cmd.add("--overrides");
-            cmd.add(overrides.toString());
+            cmd.add(overridesFile.toString());
         }
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
@@ -217,7 +265,7 @@ public class ScanAction extends AnAction {
     private static Target resolveTarget(AnActionEvent event, Project project) {
         VirtualFile vf = firstSelected(event);
         if (vf == null) {
-            vf = project.getBaseDir();
+            vf = ProjectUtil.guessProjectDir(project);
         }
         if (vf == null) {
             return null;
@@ -246,7 +294,7 @@ public class ScanAction extends AnAction {
             return base;
         }
         try {
-            VirtualFile root = ProjectRootManager.getInstance(project).getFileIndex().getContentRootForFile(vf);
+            VirtualFile root = project.getService(ProjectRootManager.class).getFileIndex().getContentRootForFile(vf);
             if (root != null) {
                 return root.getPath();
             }
@@ -285,20 +333,165 @@ public class ScanAction extends AnAction {
     }
 
     static Path locateJar() {
+        // 方式1：从当前类自身所在位置向上查找插件目录下的 mappeek.jar
+        Path fromSelf = jarFromCodeSource();
+        if (fromSelf != null) {
+            return fromSelf;
+        }
+        // 方式2：在 IDE 插件目录下查找（兼容插件目录名不同或安装位置自定义的情况）
+        for (Path pluginsRoot : pluginRoots()) {
+            Path expected = pluginsRoot.resolve("mappeek-idea").resolve("lib").resolve("mappeek.jar");
+            if (Files.isRegularFile(expected)) {
+                return expected;
+            }
+            Path found = searchJar(pluginsRoot, 3);
+            if (found != null) {
+                return found;
+            }
+        }
+        // 方式3：回退到开发环境的构建产物
         try {
-            IdeaPluginDescriptor desc = PluginManagerCore.getPlugin(PluginId.getId("mappeek.idea"));
-            if (desc != null) {
-                Path base = desc.getPluginPath();
-                Path jar = base.resolve("lib").resolve("mappeek.jar");
-                if (Files.isRegularFile(jar)) {
+            Path userDir = Paths.get(System.getProperty("user.dir", "."));
+            Path distJar = userDir.resolve("dist").resolve("mappeek-idea").resolve("lib").resolve("mappeek.jar");
+            if (Files.isRegularFile(distJar)) {
+                return distJar;
+            }
+            Path buildJar = userDir.resolve("..").resolve("mappeek-core").resolve("target").resolve("mappeek.jar");
+            if (Files.isRegularFile(buildJar)) {
+                return buildJar;
+            }
+        } catch (Throwable ignored) {
+            // 忽略
+        }
+        return null;
+    }
+
+    /** 自身 jar 的上一级或上上级目录中是否带有 mappeek.jar；分发包内嵌时先解压到临时目录 */
+    private static Path jarFromCodeSource() {
+        try {
+            java.security.CodeSource source = ScanAction.class.getProtectionDomain().getCodeSource();
+            if (source == null || source.getLocation() == null) {
+                return null;
+            }
+            String spec = source.getLocation().toString();
+            int bang = spec.indexOf("!/");
+            if (bang >= 0) {
+                // 插件以 zip 分发包形式加载：jar:file:/.../mappeek-idea.zip!/mappeek-idea/lib/mappeek-idea.jar
+                return extractFromDistribution(spec.substring(0, bang), spec.substring(bang + 2));
+            }
+            if (!spec.startsWith("file:")) {
+                return null;
+            }
+            Path self = Paths.get(java.net.URI.create(spec));
+            Path dir = Files.isDirectory(self) ? self : self.getParent();
+            for (int i = 0; i < 4 && dir != null; i++) {
+                Path jar = jarUnder(dir);
+                if (jar != null) {
                     return jar;
+                }
+                dir = dir.getParent();
+            }
+        } catch (Throwable ignored) {
+            // 取不到自身位置时继续走插件目录查找
+        }
+        return null;
+    }
+
+    private static Path jarUnder(Path dir) {
+        Path direct = dir.resolve("mappeek.jar");
+        if (Files.isRegularFile(direct)) {
+            return direct;
+        }
+        Path inLib = dir.resolve("lib").resolve("mappeek.jar");
+        if (Files.isRegularFile(inLib)) {
+            return inLib;
+        }
+        return null;
+    }
+
+    /** IDE 插件目录：优先系统属性，其次平台 API */
+    private static List<Path> pluginRoots() {
+        List<Path> roots = new ArrayList<>();
+        try {
+            String plugins = System.getProperty("idea.plugins.path");
+            if (plugins != null && !plugins.isBlank()) {
+                roots.add(Paths.get(plugins));
+            }
+        } catch (Throwable ignored) {
+            // 忽略
+        }
+        try {
+            String plugins = PathManager.getPluginsPath();
+            if (plugins != null && !plugins.isBlank()) {
+                Path path = Paths.get(plugins);
+                if (roots.stream().noneMatch(path::equals)) {
+                    roots.add(path);
                 }
             }
         } catch (Throwable ignored) {
-            // 回退到插件目录约定
+            // 忽略
         }
-        Path fallback = Paths.get(PathManager.getPluginsPath(), "mappeek-idea", "lib", "mappeek.jar");
-        return Files.isRegularFile(fallback) ? fallback : null;
+        return roots;
+    }
+
+    /** 在插件根目录下有限深度查找 lib/mappeek.jar，避免遍历无关文件 */
+    private static Path searchJar(Path root, int depth) {
+        if (root == null || depth < 0 || !Files.isDirectory(root)) {
+            return null;
+        }
+        Path jar = jarUnder(root);
+        if (jar != null) {
+            return jar;
+        }
+        try (java.util.stream.Stream<Path> children = Files.list(root)) {
+            for (Path child : (Iterable<Path>) children.filter(Files::isDirectory)::iterator) {
+                Path found = searchJar(child, depth - 1);
+                if (found != null) {
+                    return found;
+                }
+            }
+        } catch (IOException ignored) {
+            // 无权限或已删除时跳过
+        }
+        return null;
+    }
+
+    /** 插件以 zip 分发包加载时，把包内的 lib/mappeek.jar 提取到临时目录 */
+    private static Path extractFromDistribution(String outer, String innerPath) {
+        try {
+            String fileSpec = outer.startsWith("jar:") ? outer.substring(4) : outer;
+            if (!fileSpec.startsWith("file:")) {
+                return null;
+            }
+            Path zip = Paths.get(java.net.URI.create(fileSpec));
+            if (!Files.isRegularFile(zip)) {
+                return null;
+            }
+            try (java.util.zip.ZipFile zipFile = new java.util.zip.ZipFile(zip.toFile())) {
+                java.util.zip.ZipEntry entry = null;
+                java.util.Enumeration<? extends java.util.zip.ZipEntry> entries = zipFile.entries();
+                while (entries.hasMoreElements()) {
+                    java.util.zip.ZipEntry candidate = entries.nextElement();
+                    String name = candidate.getName();
+                    if (!candidate.isDirectory() && name.endsWith("/lib/mappeek.jar")) {
+                        entry = candidate;
+                        break;
+                    }
+                }
+                if (entry == null) {
+                    return null;
+                }
+                Path target = Paths.get(System.getProperty("java.io.tmpdir", "."))
+                        .resolve("mappeek-core").resolve("mappeek.jar");
+                Files.createDirectories(target.getParent());
+                try (java.io.InputStream in = zipFile.getInputStream(entry)) {
+                    Files.copy(in, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+                return Files.isRegularFile(target) ? target : null;
+            }
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     static String javaExecutable() {
@@ -316,7 +509,7 @@ public class ScanAction extends AnAction {
 
     static String detectLevel(Project project) {
         try {
-            Sdk sdk = ProjectRootManager.getInstance(project).getProjectSdk();
+            Sdk sdk = project.getService(ProjectRootManager.class).getProjectSdk();
             if (sdk != null) {
                 String mapped = majorOf(sdk.getVersionString());
                 if (mapped != null) {
@@ -388,7 +581,7 @@ public class ScanAction extends AnAction {
         }
         VirtualFile vf = LocalFileSystem.getInstance().refreshAndFindFileByPath(path.toString());
         if (vf != null) {
-            FileEditorManager.getInstance(project).openFile(vf, true);
+            project.getService(FileEditorManager.class).openFile(vf, true);
         }
     }
 

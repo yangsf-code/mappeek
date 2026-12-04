@@ -1,7 +1,7 @@
 <idea-plugin>
     <id>mappeek.idea</id>
     <name>MapPeek</name>
-    <version>0.1.1</version>
+    <version>0.1.4</version>
     <vendor url="https://github.com/yangsf-code/mappeek" email="yangsf_app@163.com">疯狂de程序员</vendor>
     <description><![CDATA[
         MapPeek detects the Map request and response fields of Java endpoints and turns them into API documentation your frontend can use right away.
@@ -32,15 +32,21 @@
         <p>只读取源码，不编译、不启动容器、不修改业务文件。唯一写入是项目根目录下的 <code>.mappeek</code>。</p>
     ]]></description>
     <change-notes><![CDATA[
-        MapPeek <b>0.1.1</b>
+                                                                                                                        <!-- changelog:begin -->
+        MapPeek 0.1.4
         <ul>
-            <li>首次发布：Map 字段识别、工具窗口编辑与预览、OpenAPI 与 JSON Schema 导出</li>
+            <li>移除弃用与内部 API 调用，适配 IntelliJ IDEA 2026.x，插件验证器结果 Compatible（0 弃用 / 0 内部 API）</li>
+            <li>修复扫描时报「插件安装目录下缺少 lib/mappeek.jar」的问题，改为多路径定位，兼容 zip 分发包与自定义插件目录</li>
+            <li>兼容 Java 20+，改用 URI 解析插件路径，去掉已弃用的 URL 构造器</li>
         </ul>
         <p><b>English</b></p>
-        MapPeek <b>0.1.1</b>
+        MapPeek 0.1.4
         <ul>
-            <li>First release: Map field detection, in-IDE editing and preview, OpenAPI and JSON Schema export</li>
+            <li>Removed deprecated and internal API usages; compatible with IntelliJ IDEA 2026.x (Plugin Verifier: Compatible, 0 deprecated / 0 internal API)</li>
+            <li>Fixed "lib/mappeek.jar is missing from the plugin directory" on scan by resolving the core jar from multiple locations, including zip distributions and custom plugin directories</li>
+            <li>Compatible with Java 20+: plugin paths are parsed with URI instead of the deprecated URL constructor</li>
         </ul>
+        <!-- changelog:end -->
     ]]></change-notes>
     <idea-version since-build="233"/>
 

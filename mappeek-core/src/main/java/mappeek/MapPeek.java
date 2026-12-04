@@ -5,6 +5,7 @@ import com.github.javaparser.StaticJavaParser;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
+import com.github.javaparser.ast.body.ConstructorDeclaration;
 import com.github.javaparser.ast.body.FieldDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.body.Parameter;
@@ -18,11 +19,13 @@ import com.github.javaparser.ast.expr.BooleanLiteralExpr;
 import com.github.javaparser.ast.expr.CastExpr;
 import com.github.javaparser.ast.expr.CharLiteralExpr;
 import com.github.javaparser.ast.expr.ClassExpr;
+import com.github.javaparser.ast.expr.ConditionalExpr;
 import com.github.javaparser.ast.expr.DoubleLiteralExpr;
 import com.github.javaparser.ast.expr.EnclosedExpr;
 import com.github.javaparser.ast.expr.Expression;
 import com.github.javaparser.ast.expr.FieldAccessExpr;
 import com.github.javaparser.ast.expr.IntegerLiteralExpr;
+import com.github.javaparser.ast.expr.LambdaExpr;
 import com.github.javaparser.ast.expr.LongLiteralExpr;
 import com.github.javaparser.ast.expr.MemberValuePair;
 import com.github.javaparser.ast.expr.MethodCallExpr;
@@ -30,9 +33,14 @@ import com.github.javaparser.ast.expr.NameExpr;
 import com.github.javaparser.ast.expr.NormalAnnotationExpr;
 import com.github.javaparser.ast.expr.ObjectCreationExpr;
 import com.github.javaparser.ast.expr.SingleMemberAnnotationExpr;
+import com.github.javaparser.ast.expr.AssignExpr;
 import com.github.javaparser.ast.expr.StringLiteralExpr;
+import com.github.javaparser.ast.expr.SuperExpr;
+import com.github.javaparser.ast.expr.ThisExpr;
 import com.github.javaparser.ast.stmt.BlockStmt;
+import com.github.javaparser.ast.stmt.ExpressionStmt;
 import com.github.javaparser.ast.stmt.ReturnStmt;
+import com.github.javaparser.ast.type.ClassOrInterfaceType;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
@@ -74,6 +82,10 @@ public final class MapPeek {
 
     static final Set<String> MAPPING_ANNOTATIONS = Set.of(
             "RequestMapping", "GetMapping", "PostMapping", "PutMapping", "DeleteMapping", "PatchMapping");
+
+    /** 人工修改接口路径时允许的 HTTP 方法 */
+    static final Set<String> HTTP_METHODS = Set.of(
+            "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS");
 
     /** 只对白名单里的包装方法做解包，避免把业务方法的参数误当成返回值。 */
     static final Set<String> WRAPPER_CALLS = Set.of(
@@ -139,10 +151,26 @@ public final class MapPeek {
         final Map<String, String> descriptions = new LinkedHashMap<>();
         final Map<String, String> summaries = new LinkedHashMap<>();
         final Map<String, String> types = new LinkedHashMap<>();
+        /** 人工删除的字段，key 为 接口|方向|字段 */
+        final Set<String> deleted = new LinkedHashSet<>();
+        /** 人工修改过的接口方法+路径，key 为 apiKey */
+        final Map<String, String> endpoints = new LinkedHashMap<>();
+        /** CSV 中声明的字段，key 为 接口|方向；扫描结果里没有的会被当作人工新增 */
+        final Map<String, List<ManualField>> declared = new LinkedHashMap<>();
 
         boolean isEmpty() {
-            return descriptions.isEmpty() && summaries.isEmpty() && types.isEmpty();
+            return descriptions.isEmpty() && summaries.isEmpty() && types.isEmpty()
+                    && deleted.isEmpty() && endpoints.isEmpty() && declared.isEmpty();
         }
+    }
+
+    /** mappeek-edit.csv 中人工新增的一行字段 */
+    static final class ManualField {
+        String name;
+        String type;
+        String confidence;
+        String description;
+        boolean required;
     }
 
     static Overrides loadOverrides(Path file) throws IOException {
@@ -160,8 +188,19 @@ public final class MapPeek {
             if (cols.size() < 7) {
                 continue;
             }
+            String apiKey = cols.get(0).trim();
+            String direction = cols.get(1).trim().toLowerCase(java.util.Locale.ROOT);
+            String name = cols.get(2).trim();
+            if (apiKey.isEmpty() || name.isEmpty()) {
+                continue;
+            }
+            String fieldKey = apiKey + "|" + direction + "|" + name;
+            // 第 9 列 deleted=true 表示这一行是人工删除的字段，只用于抑制扫描结果
+            if (cols.size() > 8 && "true".equalsIgnoreCase(cols.get(8).trim())) {
+                out.deleted.add(fieldKey);
+                continue;
+            }
             String desc = cols.get(6).trim();
-            String fieldKey = cols.get(0) + "|" + cols.get(1) + "|" + cols.get(2);
             if (!desc.isEmpty()) {
                 out.descriptions.put(fieldKey, desc);
             }
@@ -173,14 +212,29 @@ public final class MapPeek {
                 String summary = cols.get(7).trim();
                 if (!summary.isEmpty()) {
                     // 同一接口的标题会重复出现在每行，取第一行非空值（IDE 保存时会把所有行同步成一致）
-                    out.summaries.putIfAbsent(cols.get(0), summary);
+                    out.summaries.putIfAbsent(apiKey, summary);
                 }
             }
+            // 第 12 列 endpointEdited=true 表示接口的方法+路径被人工改过，扫描时以人工值为准
+            if (cols.size() > 11 && "true".equalsIgnoreCase(cols.get(11).trim())) {
+                String endpoint = cols.get(10).trim();
+                if (!endpoint.isEmpty()) {
+                    out.endpoints.putIfAbsent(apiKey, endpoint);
+                }
+            }
+            ManualField manual = new ManualField();
+            manual.name = name;
+            manual.type = type;
+            manual.confidence = cols.get(5).trim();
+            manual.description = desc;
+            manual.required = "true".equalsIgnoreCase(cols.get(4).trim());
+            out.declared.computeIfAbsent(apiKey + "|" + direction, k -> new ArrayList<>())
+                    .add(manual);
         }
         return out;
     }
 
-    /** 人工填写的说明与标题优先于静态分析结果 */
+    /** 人工填写的说明、标题与增删优先于静态分析结果 */
     static void applyOverrides(Report report, Overrides overrides) {
         if (overrides.isEmpty()) {
             return;
@@ -190,13 +244,143 @@ public final class MapPeek {
             if (summary != null) {
                 api.summary = summary;
             }
-            api.requestFields.forEach((name, field) -> {
-                applyFieldOverrides(overrides, api.key + "|request|" + name, field);
-            });
-            api.responseFields.forEach((name, field) -> {
-                applyFieldOverrides(overrides, api.key + "|response|" + name, field);
-            });
+            String endpoint = overrides.endpoints.get(api.key);
+            if (endpoint != null) {
+                applyEndpointOverride(api, endpoint);
+            }
+            applyDirectionOverrides(overrides, api, "request",
+                    api.requestFields, api.deletedRequestFields);
+            applyDirectionOverrides(overrides, api, "response",
+                    api.responseFields, api.deletedResponseFields);
         }
+    }
+
+    /** 人工修改的接口方法+路径：支持 "GET /api/user" 或只写 "/api/user"（沿用扫描到的方法） */
+    static void applyEndpointOverride(ApiModel api, String raw) {
+        String text = raw == null ? "" : raw.trim();
+        if (text.isEmpty()) {
+            return;
+        }
+        String method = api.httpMethod == null ? "" : api.httpMethod;
+        String path = text;
+        int space = text.indexOf(' ');
+        if (space > 0) {
+            String maybe = text.substring(0, space).trim()
+                    .toUpperCase(java.util.Locale.ROOT);
+            if (HTTP_METHODS.contains(maybe)) {
+                method = maybe;
+                path = text.substring(space + 1).trim();
+            }
+        }
+        if (path.isEmpty()) {
+            return;
+        }
+        if (!path.startsWith("/")) {
+            path = "/" + path;
+        }
+        api.httpMethod = method;
+        api.path = path.replaceAll("//+", "/");
+        api.endpointEdited = true;
+    }
+
+    /** 先处理删除，再回填说明/类型，最后追加扫描结果里不存在的人工新增字段 */
+    static void applyDirectionOverrides(Overrides overrides, ApiModel api, String direction,
+                                        LinkedHashMap<String, FieldModel> fields,
+                                        LinkedHashMap<String, FieldModel> deletedFields) {
+        String prefix = api.key + "|" + direction + "|";
+        for (String key : overrides.deleted) {
+            if (!key.startsWith(prefix)) {
+                continue;
+            }
+            String name = key.substring(prefix.length());
+            FieldModel removed = fields.remove(name);
+            if (removed != null) {
+                deletedFields.putIfAbsent(name, removed);
+            }
+        }
+        fields.forEach((name, field) -> applyFieldOverrides(overrides, prefix + name, field));
+
+        List<ManualField> manuals = overrides.declared.get(api.key + "|" + direction);
+        if (manuals == null) {
+            return;
+        }
+        boolean added = false;
+        for (ManualField manual : manuals) {
+            if (fields.containsKey(manual.name) || overrides.deleted.contains(prefix + manual.name)) {
+                continue;
+            }
+            // 旧版本遗留的 * / data.* 占位：已经存在具体子字段时不再补回
+            if (manual.name.equals("*")) {
+                if (!fields.isEmpty()) {
+                    continue;
+                }
+            } else if (manual.name.endsWith(".*")) {
+                String parent = manual.name.substring(0, manual.name.length() - 1);
+                boolean hasChild = false;
+                for (String key : fields.keySet()) {
+                    if (key.startsWith(parent)) {
+                        hasChild = true;
+                        break;
+                    }
+                }
+                if (hasChild) {
+                    continue;
+                }
+            }
+            // 旧版本把 Mapper 字段平铺在根上（如 maxPrice），现在已挂到 lastMonthZbPrice 等节点下。
+            // 同名叶子存在时把人工说明迁移过去，不再重新补一条根字段，避免新旧结构并存。
+            List<String> migrated = new ArrayList<>();
+            for (String key : fields.keySet()) {
+                if (!key.equals(manual.name) && fieldLeaf(key).equals(manual.name)) {
+                    migrated.add(key);
+                }
+            }
+            if (!migrated.isEmpty()) {
+                for (String key : migrated) {
+                    FieldModel field = fields.get(key);
+                    if (manual.description != null && !manual.description.isEmpty()
+                            && (field.description == null || field.description.isBlank())) {
+                        field.description = manual.description;
+                    }
+                    if (manual.required) {
+                        field.required = true;
+                    }
+                }
+                continue;
+            }
+            FieldModel field = new FieldModel();
+            field.name = manual.name;
+            field.type = normalizeSchemaType(manual.type);
+            if (field.type == null) {
+                field.type = "string";
+            }
+            field.description = manual.description;
+            field.confidence = manual.confidence.isEmpty() ? "manual" : manual.confidence;
+            field.required = manual.required;
+            field.origin = "manual";
+            field.file = "mappeek-edit.csv";
+            field.line = 0;
+            fields.put(field.name, field);
+            added = true;
+        }
+        if (added) {
+            // 人工补了字段，就认为该方向需要按 Map 文档导出
+            if ("request".equals(direction)) {
+                api.mapIn = true;
+            } else {
+                api.mapOut = true;
+            }
+        }
+    }
+
+    /** 字段路径的叶子名，rows[].id -> id */
+    static String fieldLeaf(String name) {
+        String text = name == null ? "" : name;
+        while (text.endsWith("[]")) {
+            text = text.substring(0, text.length() - 2);
+        }
+        int i = text.lastIndexOf('.');
+        return i >= 0 ? text.substring(i + 1) : text;
     }
 
     /** 人工填写的说明与类型优先；类型改动时清掉原有 format，避免出现 integer + date-time 这类冲突 */
@@ -250,8 +434,8 @@ public final class MapPeek {
         System.out.println();
         System.out.println("参数:");
         System.out.println("  --src      必填，分析范围：目录或单个 .java 文件");
-        System.out.println("  --resolve  可选，解析范围：默认与 --src 相同，建议给模块根目录以保证能跟到 service");
-        System.out.println("  --mapper   可选，MyBatis XML 所在目录，默认与 --resolve 相同");
+        System.out.println("  --resolve  可选，解析范围：默认与 --src 相同；可重复传入多个模块根目录");
+        System.out.println("  --mapper   可选，MyBatis XML 所在目录，默认与 --resolve 相同；可重复");
         System.out.println("  --out      可选，输出目录，默认 ./mappeek-out");
         System.out.println("  --only     可选，只处理一个接口，格式 Class#method");
         System.out.println("  --format   可选，导出格式：openapi,md,dto,json,report，默认 openapi,md，all 表示全部");
@@ -267,9 +451,9 @@ public final class MapPeek {
     static final class Args {
         /** 分析范围：只报告这个目录或文件里的接口 */
         Path srcDir;
-        /** 解析范围：方法索引与常量索引的建立范围，默认同 srcDir */
-        Path resolveDir;
-        Path mapperDir;
+        /** 解析范围：方法索引与常量索引的建立范围，默认同 srcDir；可重复传入多个根目录 */
+        List<Path> resolveDirs = new ArrayList<>();
+        List<Path> mapperDirs = new ArrayList<>();
         Path outDir = Paths.get("mappeek-out");
         Path verifyFile;
         /** 只处理某个接口，格式 Class#method 或全限定名#method */
@@ -288,8 +472,8 @@ public final class MapPeek {
                 String k = argv[i];
                 switch (k) {
                     case "--src" -> r.srcDir = Paths.get(next(argv, ++i, k));
-                    case "--resolve" -> r.resolveDir = Paths.get(next(argv, ++i, k));
-                    case "--mapper" -> r.mapperDir = Paths.get(next(argv, ++i, k));
+                    case "--resolve" -> r.resolveDirs.add(Paths.get(next(argv, ++i, k)));
+                    case "--mapper" -> r.mapperDirs.add(Paths.get(next(argv, ++i, k)));
                     case "--out" -> r.outDir = Paths.get(next(argv, ++i, k));
                     case "--verify" -> r.verifyFile = Paths.get(next(argv, ++i, k));
                     case "--only" -> r.only = next(argv, ++i, k);
@@ -303,11 +487,11 @@ public final class MapPeek {
                     default -> System.out.println("忽略未知参数: " + k);
                 }
             }
-            if (r.resolveDir == null) {
-                r.resolveDir = r.srcDir;
+            if (r.resolveDirs.isEmpty()) {
+                r.resolveDirs.add(r.srcDir);
             }
-            if (r.mapperDir == null) {
-                r.mapperDir = r.resolveDir;
+            if (r.mapperDirs.isEmpty()) {
+                r.mapperDirs.addAll(r.resolveDirs);
             }
             return r;
         }
@@ -396,11 +580,19 @@ public final class MapPeek {
         int line;
         boolean mapIn;
         boolean mapOut;
+        /** 接口的方法+路径是否被人工修改过；是的话扫描时以人工值为准 */
+        boolean endpointEdited;
+        /** 顶层数组层数，例如 List<OrderDto> = 1，List<List<OrderDto>> = 2 */
+        int requestArrayDepth;
+        int responseArrayDepth;
         LinkedHashMap<String, FieldModel> fields = new LinkedHashMap<>();
         /** 入参字段：来自对 Map 参数的 get/containsKey 读取 */
         LinkedHashMap<String, FieldModel> requestFields = new LinkedHashMap<>();
         /** 出参字段：来自方法内构建的 Map */
         LinkedHashMap<String, FieldModel> responseFields = new LinkedHashMap<>();
+        /** 被人工删除的扫描字段，写回 CSV 时保留 deleted 标记，避免下次扫描复活 */
+        LinkedHashMap<String, FieldModel> deletedRequestFields = new LinkedHashMap<>();
+        LinkedHashMap<String, FieldModel> deletedResponseFields = new LinkedHashMap<>();
         List<String> notes = new ArrayList<>();
     }
 
@@ -428,6 +620,7 @@ public final class MapPeek {
         int javaFiles;
         int resolvedFiles;
         int parseFailures;
+        List<String> resolveRoots = new ArrayList<>();
         int controllers;
         int mappingMethods;
         int mapApis;
@@ -485,9 +678,16 @@ public final class MapPeek {
 
         final Args args;
 
+        /** 项目 application.properties / yml 中读取到的配置，用于解析路径占位符 */
+        final Map<String, String> projectProperties = new LinkedHashMap<>();
+        /** 配置文件里的全局路径前缀：context-path + servlet-path */
+        String endpointPrefix = "";
+
         final Map<Path, CompilationUnit> units = new LinkedHashMap<>();
         final Map<String, MethodRef> methodsByKey = new LinkedHashMap<>();
         final Map<String, List<MethodRef>> methodIndex = new HashMap<>();
+        /** MyBatis 语句按方法名索引，供 Mapper 接口调用处解析出字段 */
+        final Map<String, List<MapperStmt>> mapperIndex = new LinkedHashMap<>();
         final Map<String, ClassRef> classIndex = new HashMap<>();
         final Map<String, String> constBySimple = new HashMap<>();
         final Map<String, String> constByQualified = new HashMap<>();
@@ -496,6 +696,8 @@ public final class MapPeek {
         final Map<Path, List<CommentInfo>> commentsByFile = new HashMap<>();
         final Set<String> ambiguousConsts = new HashSet<>();
         final Set<String> consumedMethods = new HashSet<>();
+        /** 当前接口在调用链里已经嵌套展开过的 Mapper 语句，避免再平铺到响应根 */
+        final Set<MapperStmt> apiConsumedMappers = new HashSet<>();
 
         int javaFiles;
         int resolvedFiles;
@@ -529,11 +731,15 @@ public final class MapPeek {
             indexConstants();
             indexMethods();
             scanMapperXml();
+            loadEndpointPrefix();
             scanApis();
             Report r = new Report();
             r.javaFiles = javaFiles;
             r.resolvedFiles = resolvedFiles;
             r.parseFailures = parseFailures;
+            for (Path root : args.resolveDirs) {
+                r.resolveRoots.add(root.toString());
+            }
             r.controllers = controllers;
             r.mappingMethods = mappingMethods;
             r.mapApis = mapApis;
@@ -553,14 +759,29 @@ public final class MapPeek {
         // ---------- 文件收集与解析 ----------
 
         void collectAndParse() throws IOException {
-            List<Path> files;
-            try (Stream<Path> s = Files.walk(args.resolveDir)) {
-                files = s.filter(Files::isRegularFile)
-                        .filter(p -> p.toString().endsWith(".java"))
-                        .filter(p -> !isIgnored(p))
-                        .sorted()
-                        .toList();
+            LinkedHashSet<Path> all = new LinkedHashSet<>();
+            for (Path root : args.resolveDirs) {
+                if (!Files.exists(root)) {
+                    continue;
+                }
+                if (Files.isRegularFile(root)) {
+                    if (root.toString().endsWith(".java") && !isIgnored(root)) {
+                        all.add(root.toAbsolutePath().normalize());
+                    }
+                    continue;
+                }
+                try (Stream<Path> s = Files.walk(root)) {
+                    s.filter(Files::isRegularFile)
+                            .filter(p -> p.toString().endsWith(".java"))
+                            .filter(p -> !isIgnored(p))
+                            .map(p -> p.toAbsolutePath().normalize())
+                            .forEach(all::add);
+                } catch (IOException e) {
+                    diagnostics.add("解析目录遍历失败: " + root + " -> " + brief(e));
+                }
             }
+            List<Path> files = new ArrayList<>(all);
+            files.sort(null);
             resolvedFiles = files.size();
             javaFiles = (int) files.stream().filter(this::inScope).count();
             for (Path p : files) {
@@ -712,17 +933,29 @@ public final class MapPeek {
         // ---------- MyBatis ----------
 
         void scanMapperXml() {
-            List<Path> xmls;
-            try (Stream<Path> s = Files.walk(args.mapperDir)) {
-                xmls = s.filter(Files::isRegularFile)
-                        .filter(p -> p.toString().endsWith(".xml"))
-                        .filter(p -> !isIgnored(p))
-                        .sorted()
-                        .toList();
-            } catch (IOException e) {
-                diagnostics.add("mapper 目录遍历失败: " + brief(e));
-                return;
+            LinkedHashSet<Path> all = new LinkedHashSet<>();
+            for (Path root : args.mapperDirs) {
+                if (!Files.exists(root)) {
+                    continue;
+                }
+                if (Files.isRegularFile(root)) {
+                    if (root.toString().endsWith(".xml") && !isIgnored(root)) {
+                        all.add(root.toAbsolutePath().normalize());
+                    }
+                    continue;
+                }
+                try (Stream<Path> s = Files.walk(root)) {
+                    s.filter(Files::isRegularFile)
+                            .filter(p -> p.toString().endsWith(".xml"))
+                            .filter(p -> !isIgnored(p))
+                            .map(p -> p.toAbsolutePath().normalize())
+                            .forEach(all::add);
+                } catch (IOException e) {
+                    diagnostics.add("mapper 目录遍历失败: " + root + " -> " + brief(e));
+                }
             }
+            List<Path> xmls = new ArrayList<>(all);
+            xmls.sort(null);
             for (Path p : xmls) {
                 Document doc = parseXml(p);
                 if (doc == null) {
@@ -775,7 +1008,7 @@ public final class MapPeek {
                         st.fields = resultMaps.getOrDefault(shortId(resultMap), List.of());
                     }
                     st.attributed = false;
-                    mappers.add(st);
+                    registerMapper(st);
                 }
                 // 注解 @Select 在 scanApis 阶段通过方法索引补充
             }
@@ -804,7 +1037,31 @@ public final class MapPeek {
                 st.fields = sf.names;
                 st.unknown = sf.unknown;
                 st.reason = sf.reason;
-                mappers.add(st);
+                if (st.fields.isEmpty()) {
+                    // @Select(select *) 时字段由 @Results(@Result(property=...)) 声明
+                    AnnotationExpr results = annotation(ref.md, "Results");
+                    if (results != null) {
+                        List<String> props = new ArrayList<>();
+                        for (AnnotationExpr inner : results.findAll(AnnotationExpr.class)) {
+                            if (!"Result".equals(inner.getName().getIdentifier())) {
+                                continue;
+                            }
+                            String prop = annotationNamedValue(inner, "property");
+                            if (prop != null && !prop.isEmpty()) {
+                                props.add(prop);
+                            }
+                        }
+                        st.fields = props;
+                    }
+                }
+                registerMapper(st);
+            }
+        }
+
+        void registerMapper(MapperStmt st) {
+            mappers.add(st);
+            if (st.id != null && !st.id.isEmpty()) {
+                mapperIndex.computeIfAbsent(st.id, k -> new ArrayList<>()).add(st);
             }
         }
 
@@ -852,9 +1109,14 @@ public final class MapPeek {
                         boolean bodyIn = md.getParameters().stream()
                                 .anyMatch(p -> parsedBodyType(md, p) != null);
                         boolean pojoOut = pojoReturn(md.getTypeAsString()) != null;
+                        boolean listPojoIn = md.getParameters().stream()
+                                .anyMatch(p -> listPojoType(p.getTypeAsString()) != null);
+                        boolean scalarIn = md.getParameters().stream()
+                                .anyMatch(p -> isScalarParam(md, p));
                         boolean mapIn = md.getParameters().stream()
-                                .anyMatch(p -> isMapType(p.getTypeAsString())) || pojoIn || bodyIn;
-                        boolean mapOut = isMapType(md.getTypeAsString()) || pojoOut;
+                                .anyMatch(p -> containsMapType(p.getTypeAsString()))
+                                || pojoIn || listPojoIn || bodyIn || scalarIn;
+                        boolean mapOut = containsMapType(md.getTypeAsString()) || pojoOut;
                         if (!mapIn && !mapOut) {
                             continue;
                         }
@@ -873,7 +1135,9 @@ public final class MapPeek {
                         ApiModel api = new ApiModel();
                         api.key = apiKey;
                         api.httpMethod = mapping.getNameAsString().replace("Mapping", "").toUpperCase();
-                        api.path = joinPath(basePath, methodPath(mapping));
+                        // 路径 = 配置文件前缀 + 类级 @RequestMapping + 方法级 Mapping，并解析 ${...} 占位符
+                        api.path = joinPath(endpointPrefix,
+                                resolveValue(joinPath(basePath, methodPath(mapping))));
                         api.file = rel(file);
                         api.line = md.getBegin().map(pos -> pos.line).orElse(0);
                         api.mapIn = mapIn;
@@ -885,11 +1149,15 @@ public final class MapPeek {
                         api.tagDescription = classTagDescription(cls);
 
                         consumedMethods.add(methodRefOf(md, file).key());
+                        apiConsumedMappers.clear();
                         mergeFields(api, extractFields(md, file), api.file, "direct", "put");
 
                         List<MethodRef> callees = callees(md, file);
                         for (MethodRef ref : callees) {
                             consumedMethods.add(ref.key());
+                            if (!shouldMergeCallee(md, ref)) {
+                                continue;
+                            }
                             mergeFields(api, extractFields(ref.md, ref.file), rel(ref.file),
                                     "via:" + ref.md.getNameAsString(), "put");
                         }
@@ -936,6 +1204,67 @@ public final class MapPeek {
             return new ArrayList<>(found.values());
         }
 
+        /**
+         * 只有被调方法的返回值真正进入响应时才把它整段字段并到根上；
+         * map.put("svc", builder.build()) 这种嵌套用法交给值展开处理，避免污染响应根。
+         */
+        boolean shouldMergeCallee(MethodDeclaration md, MethodRef ref) {
+            if (md.getBody().isEmpty()) {
+                return false;
+            }
+            BlockStmt body = md.getBody().get();
+            String name = ref.md.getNameAsString();
+            int arity = ref.md.getParameters().size();
+            Set<String> returnedVars = new HashSet<>();
+            for (ReturnStmt ret : body.findAll(ReturnStmt.class)) {
+                Expression e = ret.getExpression().orElse(null);
+                while (e instanceof EnclosedExpr) {
+                    e = ((EnclosedExpr) e).getInner();
+                }
+                if (e instanceof CastExpr) {
+                    e = ((CastExpr) e).getExpression();
+                }
+                if (e instanceof NameExpr) {
+                    returnedVars.add(((NameExpr) e).getNameAsString());
+                }
+                if (containsCall(e, name, arity)) {
+                    return true;
+                }
+            }
+            for (VariableDeclarator vd : body.findAll(VariableDeclarator.class)) {
+                if (returnedVars.contains(vd.getNameAsString())
+                        && vd.getInitializer().isPresent()
+                        && containsCall(vd.getInitializer().get(), name, arity)) {
+                    return true;
+                }
+            }
+            if ("void".equals(ref.md.getTypeAsString())) {
+                for (ExpressionStmt st : body.findAll(ExpressionStmt.class)) {
+                    if (containsCall(st.getExpression(), name, arity)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        static boolean containsCall(Expression expression, String name, int arity) {
+            if (expression == null) {
+                return false;
+            }
+            if (expression instanceof MethodCallExpr direct
+                    && direct.getNameAsString().equals(name)
+                    && direct.getArguments().size() == arity) {
+                return true;
+            }
+            for (MethodCallExpr mc : expression.findAll(MethodCallExpr.class)) {
+                if (mc.getNameAsString().equals(name) && mc.getArguments().size() == arity) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         void attributeMappers(ApiModel api, MethodDeclaration md, List<MethodRef> callees) {
             String ref = annotationStringOnMethodOrParams(md, "MapSchemaRef");
             List<MapperStmt> hits = new ArrayList<>();
@@ -960,7 +1289,8 @@ public final class MapPeek {
                     }
                 }
                 for (MapperStmt st : mappers) {
-                    if (names.contains(st.id)) {
+                    // 已在调用处嵌套展开的 SQL 字段不再平铺到响应根，避免 lastMonthZbPrice.maxPrice 变成根字段
+                    if (!apiConsumedMappers.contains(st) && names.contains(st.id)) {
                         hits.add(st);
                     }
                 }
@@ -1001,10 +1331,91 @@ public final class MapPeek {
                         collectReadKeys(ref.md, paramNames, ref.file, api.requestFields);
                     }
                 }
-                if (api.requestFields.isEmpty() && !api.mapOut) {
+                collectScalarParams(md, file, api.requestFields);
+                if (api.requestFields.isEmpty() && !api.mapOut && api.requestArrayDepth == 0) {
                     api.requestFields.putAll(api.fields);
                 }
             }
+        }
+
+        static final Set<String> SCALAR_PARAM_TYPES = Set.of(
+                "String", "CharSequence", "char", "Character",
+                "int", "Integer", "long", "Long", "short", "Short", "byte", "Byte",
+                "double", "Double", "float", "Float", "BigDecimal", "Number",
+                "boolean", "Boolean",
+                "LocalDate", "Date", "LocalDateTime", "Instant", "Timestamp", "ZonedDateTime");
+
+        /** 接口直接接收的简单标量参数，例如 getId(String idCode) */
+        boolean isScalarParam(MethodDeclaration md, Parameter p) {
+            if (hasAnnotation(p, "RequestBody") || hasAnnotation(p, "RequestHeader")
+                    || hasAnnotation(p, "CookieValue") || parsedBodyType(md, p) != null) {
+                return false;
+            }
+            return SCALAR_PARAM_TYPES.contains(simpleType(p.getTypeAsString()));
+        }
+
+        static boolean hasAnnotation(Parameter p, String simpleName) {
+            for (AnnotationExpr a : p.getAnnotations()) {
+                if (a.getName().getIdentifier().equals(simpleName)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** 把 String / int 这类参数补进入参，类型明确时置信度记为 high */
+        void collectScalarParams(MethodDeclaration md, Path file, Map<String, FieldModel> out) {
+            for (Parameter p : md.getParameters()) {
+                if (!isScalarParam(md, p)) {
+                    continue;
+                }
+                String name = paramName(p);
+                if (name.isEmpty() || out.containsKey(name)) {
+                    continue;
+                }
+                TypeInfo info = fromJavaType(p.getTypeAsString(), "high");
+                int line = p.getBegin().map(pos -> pos.line).orElse(0);
+                String doc = descriptionNear(file, line, p.getBegin().map(pos -> pos.column).orElse(0));
+                FieldModel f = new FieldModel();
+                f.name = name;
+                f.type = info.type();
+                f.format = info.format();
+                f.description = doc;
+                f.confidence = "high";
+                f.required = hasAnnotation(p, "NotNull") || hasAnnotation(p, "NotBlank")
+                        || hasAnnotation(p, "NotEmpty");
+                f.origin = "param";
+                f.file = rel(file);
+                f.line = line;
+                f.via = "param";
+                out.put(f.name, f);
+            }
+        }
+
+        /** 优先使用 @RequestParam("x") / @PathVariable("x") 里的名字 */
+        static String paramName(Parameter p) {
+            for (AnnotationExpr a : p.getAnnotations()) {
+                String id = a.getName().getIdentifier();
+                if (!id.equals("RequestParam") && !id.equals("PathVariable")
+                        && !id.equals("RequestHeader") && !id.equals("CookieValue")) {
+                    continue;
+                }
+                String v = annotationStringValue(a);
+                if (v != null && !v.isBlank()) {
+                    return v;
+                }
+                if (a instanceof NormalAnnotationExpr na) {
+                    for (MemberValuePair pair : na.getPairs()) {
+                        if ((pair.getNameAsString().equals("name")
+                                || pair.getNameAsString().equals("value"))
+                                && pair.getValue() instanceof StringLiteralExpr s
+                                && !s.asString().isBlank()) {
+                            return s.asString();
+                        }
+                    }
+                }
+            }
+            return p.getNameAsString();
         }
 
         void collectReadKeys(MethodDeclaration md, Set<String> paramNames, Path file,
@@ -1060,18 +1471,24 @@ public final class MapPeek {
                 return null;
             }
             String simple = simpleType(type);
-            if ("ResponseEntity".equals(simple) || "HttpEntity".equals(simple)
-                    || "Optional".equals(simple) || "Callable".equals(simple)) {
-                String inner = genericInner(type);
-                return inner == null ? null : pojoReturn(inner);
+            String unwrapped = unwrapTransparentType(type);
+            if (unwrapped != null) {
+                return pojoReturn(unwrapped);
             }
             if (isPojoType(type)) {
                 return simple;
             }
             if (isListType(type)) {
-                String inner = genericInner(type);
-                if (inner != null && isPojoType(inner)) {
-                    return simpleType(inner);
+                String inner = listElementType(type);
+                if (inner != null) {
+                    if (isPojoType(inner)) {
+                        return simpleType(inner);
+                    }
+                    // List<List<Order>>：继续向内找实体
+                    String nested = pojoReturn(inner);
+                    if (nested != null) {
+                        return nested;
+                    }
                 }
             }
             String inner = genericInner(type);
@@ -1082,6 +1499,38 @@ public final class MapPeek {
                 }
             }
             return null;
+        }
+
+        /** 顶层数组层数：List<Order> = 1，List<List<Order>> = 2，Order[] = 1 */
+        static int listDepth(String type) {
+            int depth = 0;
+            String current = type;
+            while (current != null && isListType(current)) {
+                depth++;
+                current = listElementType(current);
+            }
+            return depth;
+        }
+
+        /** List<VO> / VO[] 的元素实体类型；List<Map> 返回 "Map" */
+        String listPojoType(String type) {
+            if (!isListType(type)) {
+                return null;
+            }
+            String inner = listElementType(type);
+            if (inner == null) {
+                return null;
+            }
+            if (isListType(inner)) {
+                inner = listElementType(inner);
+            }
+            if (inner == null) {
+                return null;
+            }
+            if (isMapType(inner)) {
+                return "Map";
+            }
+            return isPojoType(inner) ? simpleType(inner) : null;
         }
 
         /** 参数是 String / Object，方法体里再转成 DTO 的常见写法 */
@@ -1136,23 +1585,109 @@ public final class MapPeek {
         /** 实体入参按字段展开，实体出参同理；Map 已识别的字段优先 */
         void expandPojoFields(ApiModel api, MethodDeclaration md, Path file) {
             for (Parameter p : md.getParameters()) {
-                String pojoParam = isPojoType(p.getTypeAsString())
-                        ? p.getTypeAsString() : parsedBodyType(md, p);
+                String type = p.getTypeAsString();
+                String listPojo = listPojoType(type);
+                if (listPojo != null) {
+                    api.requestArrayDepth = Math.max(api.requestArrayDepth, listDepth(type));
+                    if (!"Map".equals(listPojo)) {
+                        Map<String, FieldVal> vals = new LinkedHashMap<>();
+                        expandObject(listPojo, "", vals, 0, new HashMap<>(),
+                                bindTypeVars(listElementType(type)));
+                        mergePojo(api.requestFields, vals, file, "param");
+                    } else {
+                        String inner = listElementType(type);
+                        if (inner != null) {
+                            addMapValueModels(api.requestFields, "", inner, file, lineOf(p));
+                        }
+                    }
+                    continue;
+                }
+                if (isMapType(type)) {
+                    // Map<String, DTO> 参数：补充 additionalProperties 结构
+                    addMapValueModels(api.requestFields, "", type, file, lineOf(p));
+                }
+                String pojoParam = isPojoType(type) ? type : parsedBodyType(md, p);
                 if (pojoParam == null) {
                     continue;
                 }
                 Map<String, FieldVal> vals = new LinkedHashMap<>();
-                expandObject(simpleType(pojoParam), "", vals, 0, new HashSet<>(),
+                expandObject(simpleType(pojoParam), "", vals, 0, new HashMap<>(),
                         bindTypeVars(pojoParam));
                 mergePojo(api.requestFields, vals, file, "param");
             }
-            String pojo = pojoReturn(md.getTypeAsString());
+            String returnType = md.getTypeAsString();
+            if (isListType(returnType)) {
+                api.responseArrayDepth = Math.max(api.responseArrayDepth, listDepth(returnType));
+            }
+            String pojo = pojoReturn(returnType);
             if (pojo != null) {
                 Map<String, FieldVal> vals = new LinkedHashMap<>();
-                expandObject(pojo, "", vals, 0, new HashSet<>(),
-                        bindTypeVars(md.getTypeAsString()));
+                // List 返回值要取元素类型绑定泛型；普通返回值必须用完整返回类型，
+                // 否则 Result<Order> / Result<Page<Order>> 会漏绑或错绑 T
+                String typeVarsFrom = isListType(returnType) ? listElementType(returnType) : returnType;
+                expandObject(pojo, "", vals, 0, new HashMap<>(),
+                        bindTypeVars(typeVarsFrom != null ? typeVarsFrom : returnType));
                 mergePojo(api.responseFields, vals, file, "return");
+            } else if (api.responseFields.isEmpty()) {
+                // 方法体解析不到内容，或返回 Result<Map<...>> 这类包装时，
+                // 按泛型里的 Map 生成 * 结构，避免整段零字段
+                String mapType = findMapType(returnType);
+                if (mapType != null) {
+                    int line = md.getBegin().map(p -> p.line).orElse(0);
+                    addMapValueModels(api.responseFields, "", mapType, file, line);
+                }
             }
+            if (api.responseArrayDepth > 0 && api.responseFields.isEmpty()) {
+                api.responseFields.put("*", openObject(file));
+            }
+            if (api.requestArrayDepth > 0 && api.requestFields.isEmpty()) {
+                api.requestFields.put("*", openObject(file));
+            }
+            dropRedundantWildcards(api.requestFields);
+            dropRedundantWildcards(api.responseFields);
+        }
+
+        /** 已知具体字段时，根上的 * 或 data.* 只是旧占位，清掉避免树里多出通配节点 */
+        static void dropRedundantWildcards(Map<String, FieldModel> fields) {
+            if (fields.size() <= 1) {
+                return;
+            }
+            fields.remove("*");
+            List<String> wildcards = new ArrayList<>();
+            for (String key : fields.keySet()) {
+                if (key.endsWith(".*")) {
+                    wildcards.add(key);
+                }
+            }
+            for (String key : wildcards) {
+                String prefix = key.substring(0, key.length() - 1);
+                for (String other : fields.keySet()) {
+                    if (!other.equals(key) && other.startsWith(prefix)) {
+                        fields.remove(key);
+                        break;
+                    }
+                }
+            }
+        }
+
+        /** Map<String, V> 的 V 结构挂到 * / *.field，用于 Map 参数和 List<Map> 元素 */
+        void addMapValueModels(Map<String, FieldModel> out, String prefix, String mapType,
+                               Path file, int line) {
+            Map<String, FieldVal> vals = new LinkedHashMap<>();
+            String valueType = mapValueType(mapType);
+            addTypeShape(joinField(prefix, "*"), valueType == null ? "Object" : valueType,
+                    null, false, line, file, vals, 0, new HashMap<>(), "low", true);
+            mergePojo(out, vals, file, "param");
+        }
+
+        FieldModel openObject(Path file) {
+            FieldModel f = new FieldModel();
+            f.name = "*";
+            f.origin = "map";
+            f.type = "object";
+            f.confidence = "low";
+            f.file = rel(file);
+            return f;
         }
 
         void mergePojo(Map<String, FieldModel> out, Map<String, FieldVal> vals, Path file, String via) {
@@ -1179,164 +1714,1323 @@ public final class MapPeek {
 
         // ---------- 字段提取 ----------
 
+        static final class ExtractCtx {
+            final Path file;
+            final Map<String, LinkedHashMap<String, FieldVal>> vars = new LinkedHashMap<>();
+            final Map<String, LinkedHashMap<String, FieldVal>> listElems = new LinkedHashMap<>();
+            final Map<String, String> objectVars = new LinkedHashMap<>();
+            /** new PageUtils(list, total) 这类构造调用：变量 -> 字段名 -> 实参，用于把本地 List 绑定到包装字段 */
+            final Map<String, Map<String, Expression>> objectCtorArgs = new LinkedHashMap<>();
+            final Map<String, String> varTypes = new LinkedHashMap<>();
+            final Set<String> dynamicVars = new LinkedHashSet<>();
+            final List<RefPut> refPuts = new ArrayList<>();
+            final List<ListPut> listPuts = new ArrayList<>();
+            final List<ListElemRef> listElemRefs = new ArrayList<>();
+            final Set<String> callStack = new HashSet<>();
+
+            ExtractCtx(Path file) {
+                this.file = file;
+            }
+        }
+
+        static final class RefPut {
+            final String target;
+            final String prefix;
+            final String source;
+
+            RefPut(String target, String prefix, String source) {
+                this.target = target;
+                this.prefix = prefix;
+                this.source = source;
+            }
+        }
+
+        static final class ListPut {
+            final String target;
+            final String key;
+            final String source;
+
+            ListPut(String target, String key, String source) {
+                this.target = target;
+                this.key = key;
+                this.source = source;
+            }
+        }
+
+        static final class ListElemRef {
+            final String targetList;
+            final String source;
+
+            ListElemRef(String targetList, String source) {
+                this.targetList = targetList;
+                this.source = source;
+            }
+        }
+
+        static final class Output {
+            String var;
+            String prefix;
+            LinkedHashMap<String, FieldVal> fields;
+        }
+
+        static final class ScopePath {
+            final String var;
+            final String prefix;
+
+            ScopePath(String var, String prefix) {
+                this.var = var;
+                this.prefix = prefix == null ? "" : prefix;
+            }
+        }
+
         Map<String, FieldVal> extractFields(MethodDeclaration md, Path file) {
+            return extractFields(md, file, Collections.emptySet());
+        }
+
+        Map<String, FieldVal> extractFields(MethodDeclaration md, Path file, Set<String> parentStack) {
             LinkedHashMap<String, FieldVal> result = new LinkedHashMap<>();
             if (md.getBody().isEmpty()) {
                 return result;
             }
             BlockStmt body = md.getBody().get();
-            Map<String, LinkedHashMap<String, FieldVal>> vars = new LinkedHashMap<>();
-            Map<String, LinkedHashMap<String, FieldVal>> listElems = new LinkedHashMap<>();
-            Map<String, String> objectVars = new LinkedHashMap<>();
-            Set<String> dynamicVars = new LinkedHashSet<>();
+            ExtractCtx ctx = new ExtractCtx(file);
+            ctx.callStack.addAll(parentStack);
+            ctx.callStack.add(callKey(md));
+            for (Parameter p : md.getParameters()) {
+                ctx.varTypes.put(p.getNameAsString(), p.getTypeAsString());
+            }
+            // 类字段也登记类型，供 this.map / this.order 这类值展开使用；父类字段同样登记
+            ClassOrInterfaceDeclaration owner = md.findAncestor(ClassOrInterfaceDeclaration.class).orElse(null);
+            Set<String> visitedClasses = new HashSet<>();
+            while (owner != null && visitedClasses.add(owner.getNameAsString())) {
+                registerClassFields(owner, ctx);
+                ClassOrInterfaceDeclaration parent = null;
+                for (ClassOrInterfaceType t : owner.getExtendedTypes()) {
+                    ClassRef cr = classIndex.get(simpleType(t.getNameAsString()));
+                    if (cr != null && cr.cls != null) {
+                        parent = cr.cls;
+                        break;
+                    }
+                }
+                owner = parent;
+            }
 
             body.walk(n -> {
                 if (n instanceof VariableDeclarator vd) {
-                    String type = vd.getTypeAsString();
-                    Expression init = vd.getInitializer().orElse(null);
-                    if (isListType(type)) {
-                        listElems.putIfAbsent(vd.getNameAsString(), new LinkedHashMap<>());
-                    } else if (isMapCreation(init) || isMapType(type)) {
-                        vars.putIfAbsent(vd.getNameAsString(), new LinkedHashMap<>());
-                        if (init instanceof MethodCallExpr mc && isMapOfCall(mc)) {
-                            vars.get(vd.getNameAsString()).putAll(mapOfFields(mc, file));
-                        }
-                    } else {
-                        String simple = simpleType(type);
-                        if (classIndex.containsKey(simple)) {
-                            objectVars.putIfAbsent(vd.getNameAsString(), simple);
-                        }
-                    }
+                    handleDeclaration(vd, ctx);
+                } else if (n instanceof AssignExpr ae) {
+                    handleAssign(ae, ctx);
                 } else if (n instanceof MethodCallExpr mc) {
                     String name = mc.getNameAsString();
                     if (name.equals("put") || name.equals("putIfAbsent")
-                            || name.equals("replace") || name.equals("computeIfAbsent")) {
-                        handlePut(mc, vars, dynamicVars, file, listElems, objectVars);
+                            || name.equals("replace") || name.equals("computeIfAbsent")
+                            || name.equals("merge") || name.equals("compute")
+                            || name.equals("computeIfPresent")) {
+                        handlePut(mc, ctx);
                     } else if (name.equals("putAll")) {
-                        handlePutAll(mc, vars);
+                        handlePutAll(mc, ctx);
                     } else if (name.equals("add") || name.equals("addAll")) {
-                        handleListAdd(mc, vars, listElems, file);
+                        handleListAdd(mc, ctx);
                     }
                 }
             });
 
-            String outVar = resolveOutputVar(md, body);
-            if (outVar != null && vars.containsKey(outVar)) {
-                result.putAll(vars.get(outVar));
+            resolveDeferred(ctx);
+            Output out = resolveOutput(body, ctx);
+            if (out != null) {
+                LinkedHashMap<String, FieldVal> direct = new LinkedHashMap<>();
+                if (out.var != null) {
+                    if (ctx.vars.containsKey(out.var)) {
+                        direct.putAll(ctx.vars.get(out.var));
+                    } else if (ctx.listElems.containsKey(out.var)) {
+                        direct.putAll(ctx.listElems.get(out.var));
+                    }
+                } else if (out.fields != null) {
+                    direct.putAll(out.fields);
+                }
+                // 变量存在但方法体没有任何填充时，按声明的泛型补出结构，避免直接零字段
+                if (direct.isEmpty() && out.var != null) {
+                    fillShapeFromType(ctx.varTypes.get(out.var), direct, ctx);
+                }
+                if (out.prefix == null || out.prefix.isEmpty()) {
+                    result.putAll(direct);
+                } else {
+                    for (Map.Entry<String, FieldVal> e : direct.entrySet()) {
+                        result.put(joinField(out.prefix, e.getKey()), e.getValue());
+                    }
+                }
             } else {
-                // 找不到返回变量，退化为方法内全部字段的并集，交给报告标记
-                for (LinkedHashMap<String, FieldVal> v : vars.values()) {
+                // 找不到返回表达式，退化为方法内全部字段的并集，交给报告标记
+                for (LinkedHashMap<String, FieldVal> v : ctx.vars.values()) {
                     result.putAll(v);
+                }
+                for (LinkedHashMap<String, FieldVal> v : ctx.listElems.values()) {
+                    result.putAll(v);
+                }
+                // 方法体完全解析不到返回内容时，退回声明的返回类型，至少给出结构
+                if (result.isEmpty()) {
+                    fillShapeFromType(md.getTypeAsString(), result, ctx);
                 }
             }
             return result;
         }
 
-        void handlePut(MethodCallExpr mc, Map<String, LinkedHashMap<String, FieldVal>> vars,
-                       Set<String> dynamicVars, Path file,
-                       Map<String, LinkedHashMap<String, FieldVal>> listElems,
-                       Map<String, String> objectVars) {
-            String var = scopeName(mc);
-            if (var == null || mc.getArguments().isEmpty()) {
+        void registerClassFields(ClassOrInterfaceDeclaration cls, ExtractCtx ctx) {
+            for (FieldDeclaration fd : cls.getFields()) {
+                for (VariableDeclarator vd : fd.getVariables()) {
+                    String name = vd.getNameAsString();
+                    String type = vd.getTypeAsString();
+                    ctx.varTypes.putIfAbsent(name, type);
+                    if (isListType(type)) {
+                        ctx.listElems.putIfAbsent(name, new LinkedHashMap<>());
+                    } else if (isMapType(type)) {
+                        ctx.vars.putIfAbsent(name, new LinkedHashMap<>());
+                    } else {
+                        String simple = simpleType(type);
+                        if (classIndex.containsKey(simple)) {
+                            ctx.objectVars.putIfAbsent(name, simple);
+                        }
+                    }
+                }
+            }
+        }
+
+        void handleDeclaration(VariableDeclarator vd, ExtractCtx ctx) {
+            String name = vd.getNameAsString();
+            String type = vd.getTypeAsString();
+            ctx.varTypes.put(name, type);
+            Expression init = vd.getInitializer().orElse(null);
+            if (isListType(type)) {
+                ctx.listElems.putIfAbsent(name, new LinkedHashMap<>());
+                if (init instanceof NameExpr ne && ctx.listElems.containsKey(ne.getNameAsString())) {
+                    ctx.listElemRefs.add(new ListElemRef(name, ne.getNameAsString()));
+                } else if (init instanceof MethodCallExpr mc) {
+                    LinkedHashMap<String, FieldVal> elems = listElementFields(mc, ctx, 0);
+                    if (elems != null) {
+                        ctx.listElems.get(name).putAll(elems);
+                    }
+                }
+            } else if (isMapCreation(init) || isMapType(type)) {
+                ctx.vars.putIfAbsent(name, new LinkedHashMap<>());
+                if (init instanceof MethodCallExpr mc && (isMapOfCall(mc) || isSingleMapCall(mc))) {
+                    ctx.vars.get(name).putAll(mapOfFields(mc, ctx, 0));
+                } else if (init instanceof MethodCallExpr mc) {
+                    CallShape shape = methodShape(mc, ctx, 0);
+                    if (shape != null && !shape.list) {
+                        ctx.vars.get(name).putAll(shape.fields);
+                    }
+                } else if (init instanceof NameExpr ne && ctx.vars.containsKey(ne.getNameAsString())) {
+                    ctx.vars.get(name).putAll(ctx.vars.get(ne.getNameAsString()));
+                    ctx.refPuts.add(new RefPut(name, "", ne.getNameAsString()));
+                } else if (init instanceof ObjectCreationExpr oce && !oce.getArguments().isEmpty()
+                        && oce.getArgument(0) instanceof NameExpr ne
+                        && ctx.vars.containsKey(ne.getNameAsString())) {
+                    // new HashMap<>(existingMap) 保留原 Map 的字段
+                    ctx.vars.get(name).putAll(ctx.vars.get(ne.getNameAsString()));
+                    ctx.refPuts.add(new RefPut(name, "", ne.getNameAsString()));
+                } else if (init instanceof ObjectCreationExpr oce) {
+                    Output anon = anonymousMap(oce, ctx);
+                    if (anon != null && anon.var != null) {
+                        ctx.vars.get(name).putAll(ctx.vars.get(anon.var));
+                    }
+                }
+            } else {
+                String simple = simpleType(type);
+                if (classIndex.containsKey(simple)) {
+                    ctx.objectVars.putIfAbsent(name, simple);
+                    if (init instanceof ObjectCreationExpr oce) {
+                        recordCtorArgs(name, simple, oce, ctx);
+                    }
+                }
+            }
+        }
+
+        /**
+         * 变量重赋值：res = service.getZbPrice(map)、list = mapper.getList(map) 这类写法
+         * 与声明同等对待，否则返回值会被当成空 Map。
+         */
+        void handleAssign(AssignExpr ae, ExtractCtx ctx) {
+            if (!(ae.getTarget() instanceof NameExpr ne)) {
                 return;
             }
-            KeyInfo keyInfo = keyInfo(mc.getArgument(0));
-            if (keyInfo == null) {
-                dynamicVars.add(var);
+            String name = ne.getNameAsString();
+            String type = ctx.varTypes.get(name);
+            Expression rhs = ae.getValue();
+            if (isListType(type)) {
+                LinkedHashMap<String, FieldVal> dst =
+                        ctx.listElems.computeIfAbsent(name, k -> new LinkedHashMap<>());
+                if (rhs instanceof MethodCallExpr mc) {
+                    LinkedHashMap<String, FieldVal> elems = listElementFields(mc, ctx, 0);
+                    if (elems != null && !elems.isEmpty()) {
+                        dst.putAll(elems);
+                    }
+                } else if (rhs instanceof NameExpr src && ctx.listElems.containsKey(src.getNameAsString())) {
+                    ctx.listElemRefs.add(new ListElemRef(name, src.getNameAsString()));
+                }
                 return;
             }
-            String key = keyInfo.key();
-            LinkedHashMap<String, FieldVal> target =
-                    vars.computeIfAbsent(var, k -> new LinkedHashMap<>());
+            if (isMapType(type) || isMapCreation(rhs)) {
+                LinkedHashMap<String, FieldVal> dst =
+                        ctx.vars.computeIfAbsent(name, k -> new LinkedHashMap<>());
+                if (rhs instanceof MethodCallExpr mc) {
+                    if (isMapOfCall(mc) || isSingleMapCall(mc)) {
+                        dst.putAll(mapOfFields(mc, ctx, 0));
+                    } else {
+                        CallShape shape = methodShape(mc, ctx, 0);
+                        if (shape != null && !shape.list && !shape.fields.isEmpty()) {
+                            dst.putAll(shape.fields);
+                        }
+                    }
+                } else if (rhs instanceof NameExpr src && ctx.vars.containsKey(src.getNameAsString())) {
+                    dst.putAll(ctx.vars.get(src.getNameAsString()));
+                    ctx.refPuts.add(new RefPut(name, "", src.getNameAsString()));
+                } else if (rhs instanceof ObjectCreationExpr oce) {
+                    if (!oce.getArguments().isEmpty() && oce.getArgument(0) instanceof NameExpr src
+                            && ctx.vars.containsKey(src.getNameAsString())) {
+                        dst.putAll(ctx.vars.get(src.getNameAsString()));
+                        ctx.refPuts.add(new RefPut(name, "", src.getNameAsString()));
+                    } else {
+                        Output anon = anonymousMap(oce, ctx);
+                        if (anon != null && anon.var != null) {
+                            dst.putAll(ctx.vars.get(anon.var));
+                        }
+                    }
+                }
+            }
+        }
+
+        /** 变量引用延迟合并：先 put 后填充、任意层级、链式引用都能补齐 */
+        void resolveDeferred(ExtractCtx ctx) {
+            boolean changed = true;
+            int guard = 0;
+            while (changed && guard++ < 16) {
+                changed = false;
+                for (ListElemRef ref : ctx.listElemRefs) {
+                    LinkedHashMap<String, FieldVal> src = ctx.vars.get(ref.source);
+                    if (src == null) {
+                        src = ctx.listElems.get(ref.source);
+                    }
+                    if (src == null) {
+                        continue;
+                    }
+                    LinkedHashMap<String, FieldVal> dst =
+                            ctx.listElems.computeIfAbsent(ref.targetList, k -> new LinkedHashMap<>());
+                    for (Map.Entry<String, FieldVal> e : src.entrySet()) {
+                        if (!dst.containsKey(e.getKey())) {
+                            dst.put(e.getKey(), copy(e.getValue()));
+                            changed = true;
+                        }
+                    }
+                }
+                for (RefPut ref : ctx.refPuts) {
+                    LinkedHashMap<String, FieldVal> src = ctx.vars.get(ref.source);
+                    if (src == null) {
+                        continue;
+                    }
+                    LinkedHashMap<String, FieldVal> dst =
+                            ctx.vars.computeIfAbsent(ref.target, k -> new LinkedHashMap<>());
+                    for (Map.Entry<String, FieldVal> e : src.entrySet()) {
+                        String path = ref.prefix + e.getKey();
+                        if (!dst.containsKey(path)) {
+                            dst.put(path, copy(e.getValue()));
+                            changed = true;
+                        }
+                    }
+                }
+                for (ListPut ref : ctx.listPuts) {
+                    LinkedHashMap<String, FieldVal> src = ctx.listElems.get(ref.source);
+                    if (src == null) {
+                        continue;
+                    }
+                    LinkedHashMap<String, FieldVal> dst =
+                            ctx.vars.computeIfAbsent(ref.target, k -> new LinkedHashMap<>());
+                    String arrayPath = ref.key + "[]";
+                    if (!dst.containsKey(arrayPath)) {
+                        dst.put(arrayPath, new FieldVal(0, "put", "array", null, null, "medium"));
+                        changed = true;
+                    }
+                    for (Map.Entry<String, FieldVal> e : src.entrySet()) {
+                        String path = arrayPath + "." + e.getKey();
+                        if (!dst.containsKey(path)) {
+                            dst.put(path, copy(e.getValue()));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        Output resolveOutput(BlockStmt body, ExtractCtx ctx) {
+            List<ReturnStmt> returns = body.findAll(ReturnStmt.class);
+            if (returns.isEmpty()) {
+                return null;
+            }
+            return resolveReturn(returns.get(returns.size() - 1).getExpression().orElse(null), ctx, 0);
+        }
+
+        Output resolveReturn(Expression e, ExtractCtx ctx, int depth) {
+            if (e == null || depth > 8) {
+                return null;
+            }
+            if (e instanceof EnclosedExpr en) {
+                return resolveReturn(en.getInner(), ctx, depth + 1);
+            }
+            if (e instanceof CastExpr ce) {
+                return resolveReturn(ce.getExpression(), ctx, depth + 1);
+            }
+            if (e instanceof NameExpr ne) {
+                String name = ne.getNameAsString();
+                if (ctx.vars.containsKey(name) || ctx.listElems.containsKey(name)) {
+                    Output out = new Output();
+                    out.var = name;
+                    return out;
+                }
+                if (ctx.objectVars.containsKey(name)) {
+                    Output out = new Output();
+                    out.fields = expandObjectVar(name, ctx.objectVars.get(name), ctx, depth + 1);
+                    return out;
+                }
+                String fieldType = ctx.varTypes.get(name);
+                if (fieldType != null && classIndex.containsKey(simpleType(fieldType))) {
+                    Output out = new Output();
+                    out.fields = expandObjectVar(name, simpleType(fieldType), ctx, depth + 1);
+                    return out;
+                }
+                return null;
+            }
+            if (e instanceof FieldAccessExpr fa) {
+                return resolveReturn(new NameExpr(fa.getNameAsString()), ctx, depth + 1);
+            }
+            if (e instanceof MethodCallExpr mc) {
+                if (isMapOfCall(mc) || isSingleMapCall(mc)) {
+                    Output out = new Output();
+                    out.fields = mapOfFields(mc, ctx, depth + 1);
+                    return out;
+                }
+                if (isListOfCall(mc)) {
+                    Output out = new Output();
+                    out.fields = listElementFields(mc, ctx, depth + 1);
+                    return out;
+                }
+                if (WRAPPER_CALLS.contains(mc.getNameAsString()) && !mc.getArguments().isEmpty()) {
+                    Expression arg = mc.getArgument(0);
+                    Output inner = resolveReturn(arg, ctx, depth + 1);
+                    if (inner != null) {
+                        String wrapperField = wrapperFieldName(mc);
+                        if (wrapperField != null) {
+                            boolean listPayload = (inner.var != null
+                                    && ctx.listElems.containsKey(inner.var))
+                                    || isListExpression(arg, ctx);
+                            inner.prefix = joinField(inner.prefix,
+                                    wrapperField + (listPayload ? "[]" : ""));
+                        }
+                    }
+                    return inner;
+                }
+                CallShape shape = methodShape(mc, ctx, depth + 1);
+                if (shape != null) {
+                    Output out = new Output();
+                    out.fields = shape.fields;
+                    return out;
+                }
+                return null;
+            }
+            if (e instanceof ObjectCreationExpr oce) {
+                return anonymousMap(oce, ctx);
+            }
+            return null;
+        }
+
+        /**
+         * Result.ok(map) 这类包装：找到包装类里唯一承载泛型实参的字段（如 data），
+         * 返回字段名，用于把 Map 字段放到 data 下而不是响应根。
+         */
+        String wrapperFieldName(MethodCallExpr mc) {
+            Optional<MethodDeclaration> mdOpt = mc.findAncestor(MethodDeclaration.class);
+            if (mdOpt.isEmpty()) {
+                return null;
+            }
+            String wrapper = simpleType(mdOpt.get().getTypeAsString());
+            ClassRef ref = classIndex.get(wrapper);
+            if (ref == null || ref.cls == null) {
+                return null;
+            }
+            List<String> params = new ArrayList<>();
+            ref.cls.getTypeParameters().forEach(tp -> params.add(tp.getNameAsString()));
+            if (params.isEmpty()) {
+                return null;
+            }
+            String scope = mc.getScope().map(Object::toString).orElse("");
+            String name = mc.getNameAsString();
+            if (!(scope.equals(wrapper) || scope.endsWith("." + wrapper)
+                    || name.equals("ok") || name.equals("success") || name.equals("result"))) {
+                return null;
+            }
+            List<String> candidates = new ArrayList<>();
+            for (FieldDeclaration fd : ref.cls.getFields()) {
+                if (fd.isStatic()) {
+                    continue;
+                }
+                for (VariableDeclarator vd : fd.getVariables()) {
+                    if (referencesTypeParam(vd.getTypeAsString(), params)) {
+                        candidates.add(vd.getNameAsString());
+                    }
+                }
+            }
+            return candidates.size() == 1 ? candidates.get(0) : null;
+        }
+
+        static boolean referencesTypeParam(String type, List<String> params) {
+            if (type == null) {
+                return false;
+            }
+            for (String p : params) {
+                if (type.matches(".*\\b" + Pattern.quote(p) + "\\b.*")) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        static final class CallShape {
+            boolean list;
+            LinkedHashMap<String, FieldVal> fields;
+        }
+
+        static String callKey(MethodDeclaration md) {
+            // 必须带类名和参数类型：Controller / Service / Mapper 常见同名同参方法，只按方法名会误判为递归
+            String pkg = md.findCompilationUnit()
+                    .flatMap(cu -> cu.getPackageDeclaration())
+                    .map(p -> p.getNameAsString())
+                    .orElse("");
+            String cls = md.findAncestor(ClassOrInterfaceDeclaration.class)
+                    .map(ClassOrInterfaceDeclaration::getNameAsString)
+                    .orElse("");
+            StringBuilder args = new StringBuilder();
+            for (Parameter p : md.getParameters()) {
+                if (args.length() > 0) {
+                    args.append(',');
+                }
+                args.append(p.getTypeAsString());
+            }
+            return pkg + "." + cls + "#" + md.getNameAsString() + "(" + args + ")";
+        }
+
+        /** 调用接收者的声明类型，例如 insureTotalCarService -> InsureTotalCarService */
+        static String receiverType(MethodCallExpr mc, Map<String, String> varTypes) {
+            if (mc.getScope().isEmpty()) {
+                return "";
+            }
+            Expression scope = mc.getScope().get();
+            String name = null;
+            if (scope instanceof NameExpr ne) {
+                name = ne.getNameAsString();
+            } else if (scope instanceof FieldAccessExpr fa) {
+                name = fa.getNameAsString();
+            }
+            if (name == null) {
+                return "";
+            }
+            String type = varTypes.get(name);
+            return type == null ? "" : simpleType(type);
+        }
+
+        /** 实现类/子类是否对应接收者声明的接口或父类（递归父类型） */
+        boolean isReceiverType(MethodRef ref, String receiverSimple) {
+            return ref != null && ref.className != null
+                    && isReceiverType(ref.className, receiverSimple, new HashSet<>());
+        }
+
+        boolean isReceiverType(String className, String receiverSimple, Set<String> seen) {
+            String clsSimple = simpleType(className);
+            if (clsSimple.equals(receiverSimple)) {
+                return true;
+            }
+            if (!seen.add(clsSimple)) {
+                return false;
+            }
+            ClassRef cr = classIndex.get(clsSimple);
+            if (cr == null || cr.cls == null) {
+                return false;
+            }
+            for (ClassOrInterfaceType t : cr.cls.getImplementedTypes()) {
+                if (isReceiverType(t.getNameAsString(), receiverSimple, seen)) {
+                    return true;
+                }
+            }
+            for (ClassOrInterfaceType t : cr.cls.getExtendedTypes()) {
+                if (isReceiverType(t.getNameAsString(), receiverSimple, seen)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * 同名同参方法可能同时命中接口、实现类和 Mapper。优先按接收者类型过滤，
+         * 再优先选择有方法体的实现，避免接口声明把实现类挡掉。
+         */
+        MethodRef chooseMethod(MethodCallExpr mc, List<MethodRef> cands,
+                               Map<String, String> varTypes) {
+            if (cands == null || cands.isEmpty()) {
+                return null;
+            }
+            if (cands.size() == 1) {
+                return cands.get(0);
+            }
+            String receiver = receiverType(mc, varTypes);
+            List<MethodRef> matched = new ArrayList<>();
+            if (!receiver.isEmpty()) {
+                for (MethodRef r : cands) {
+                    if (isReceiverType(r, receiver)) {
+                        matched.add(r);
+                    }
+                }
+            }
+            List<MethodRef> pool = matched.isEmpty() ? cands : matched;
+            MethodRef withBody = null;
+            int bodyCount = 0;
+            for (MethodRef r : pool) {
+                if (r.md != null && r.md.getBody().isPresent()) {
+                    withBody = r;
+                    bodyCount++;
+                }
+            }
+            if (bodyCount == 1) {
+                return withBody;
+            }
+            return pool.size() == 1 ? pool.get(0) : null;
+        }
+
+        static String namespaceSimple(String namespace) {
+            if (namespace == null) {
+                return "";
+            }
+            int i = namespace.lastIndexOf('.');
+            return i >= 0 ? namespace.substring(i + 1) : namespace;
+        }
+
+        /**
+         * Mapper 接口方法没有方法体，字段来自 mapper XML / @Select。
+         * 调用处按方法名 + 接收者类型匹配对应语句，把 SQL 字段作为该调用的返回值结构。
+         */
+        LinkedHashMap<String, FieldVal> mapperFields(MethodCallExpr mc, ExtractCtx ctx) {
+            List<MapperStmt> cands = mapperIndex.get(mc.getNameAsString());
+            if (cands == null || cands.isEmpty()) {
+                return null;
+            }
+            String receiver = receiverType(mc, ctx.varTypes);
+            MapperStmt stmt = null;
+            if (!receiver.isEmpty()) {
+                for (MapperStmt st : cands) {
+                    if (receiver.equals(namespaceSimple(st.namespace))) {
+                        stmt = st;
+                        break;
+                    }
+                }
+                // 接收者类型明确却不是 Mapper，不能仅凭方法名相同就套用 SQL 字段
+                if (stmt == null) {
+                    return null;
+                }
+            }
+            if (stmt == null && cands.size() == 1) {
+                stmt = cands.get(0);
+            }
+            if (stmt == null) {
+                return null;
+            }
+            if (stmt.fields.isEmpty()) {
+                return null;
+            }
+            stmt.attributed = true;
+            apiConsumedMappers.add(stmt);
+            LinkedHashMap<String, FieldVal> fields = new LinkedHashMap<>();
+            for (String f : stmt.fields) {
+                fields.putIfAbsent(f, new FieldVal(0, "sql", "string", null, null, "medium"));
+            }
+            return fields;
+        }
+
+        /**
+         * 把方法调用的返回值解析成字段结构，用于 map.put("rows", service.list()) 这类写法。
+         * 同名方法按接收者类型优先匹配实现类；Mapper 接口回退到 XML / @Select 的字段。
+         */
+        CallShape methodShape(MethodCallExpr mc, ExtractCtx ctx, int depth) {
+            if (depth > 6) {
+                return null;
+            }
+            List<MethodRef> cands = methodIndex.get(mc.getNameAsString() + "#" + mc.getArguments().size());
+            // 先排除调用栈里的当前方法：Controller 与 Service 常常同名同参，
+            // 不能让自己参与候选，否则会把唯一的实现类挤掉。
+            ClassOrInterfaceDeclaration currentCls =
+                    mc.findAncestor(ClassOrInterfaceDeclaration.class).orElse(null);
+            boolean selfCall = mc.getScope().isEmpty()
+                    || mc.getScope().get() instanceof ThisExpr
+                    || mc.getScope().get() instanceof SuperExpr;
+            List<MethodRef> callable = new ArrayList<>();
+            if (cands != null) {
+                for (MethodRef r : cands) {
+                    if (r.md == null || ctx.callStack.contains(callKey(r.md))) {
+                        continue;
+                    }
+                    // 带接收者的调用不会指向当前类自身的方法（如 ((Service) bean).getX()）
+                    if (!selfCall && currentCls != null
+                            && simpleType(r.className).equals(currentCls.getNameAsString())) {
+                        continue;
+                    }
+                    callable.add(r);
+                }
+            }
+            boolean hasBody = false;
+            for (MethodRef r : callable) {
+                if (r.md.getBody().isPresent()) {
+                    hasBody = true;
+                    break;
+                }
+            }
+            MethodRef ref = chooseMethod(mc, callable, ctx.varTypes);
+            String receiver = receiverType(mc, ctx.varTypes);
+            // 只有“没有可下钻的方法体”时才按 Mapper 字段处理，避免把 Service 调用误判成 SQL
+            if ((ref == null && !hasBody) || (ref != null && ref.md != null && ref.md.getBody().isEmpty())) {
+                LinkedHashMap<String, FieldVal> sql = mapperFields(mc, ctx);
+                if (sql != null) {
+                    CallShape shape = new CallShape();
+                    shape.list = ref != null && ref.md != null && isListType(ref.md.getTypeAsString());
+                    shape.fields = sql;
+                    return shape;
+                }
+            }
+            if (ref != null && ref.md != null && ref.md.getBody().isPresent()) {
+                boolean list = isListType(ref.md.getTypeAsString());
+                LinkedHashMap<String, FieldVal> fields = methodFields(ref, ctx);
+                if (fields.isEmpty() && !list) {
+                    return null;
+                }
+                CallShape shape = new CallShape();
+                shape.list = list;
+                shape.fields = fields;
+                return shape;
+            }
+            // 多个实现类或接收者类型缺失时，合并同名的所有可下钻实现，至少保住响应层级
+            List<MethodRef> bodies = new ArrayList<>();
+            for (MethodRef r : callable) {
+                if (r.md.getBody().isEmpty()) {
+                    continue;
+                }
+                if (!receiver.isEmpty() && !isReceiverType(r, receiver)) {
+                    continue;
+                }
+                bodies.add(r);
+            }
+            if (bodies.isEmpty() && !receiver.isEmpty()) {
+                List<MethodRef> allBodies = new ArrayList<>();
+                for (MethodRef r : callable) {
+                    if (r.md.getBody().isPresent()) {
+                        allBodies.add(r);
+                    }
+                }
+                if (allBodies.size() == 1) {
+                    bodies = allBodies;
+                }
+            }
+            if (bodies.isEmpty()) {
+                return null;
+            }
+            boolean list = isListType(bodies.get(0).md.getTypeAsString());
+            LinkedHashMap<String, FieldVal> merged = new LinkedHashMap<>();
+            for (MethodRef r : bodies) {
+                for (Map.Entry<String, FieldVal> e : methodFields(r, ctx).entrySet()) {
+                    merged.putIfAbsent(e.getKey(), e.getValue());
+                }
+            }
+            if (merged.isEmpty() && !list) {
+                return null;
+            }
+            CallShape shape = new CallShape();
+            shape.list = list;
+            shape.fields = merged;
+            return shape;
+        }
+
+        /** 展开一个有方法体的方法，供单实现和合并多实现复用 */
+        LinkedHashMap<String, FieldVal> methodFields(MethodRef ref, ExtractCtx ctx) {
+            String key = callKey(ref.md);
+            if (ctx.callStack.contains(key)) {
+                return new LinkedHashMap<>();
+            }
+            // 调用链里真正被解析过的实现方法不再算“未归属”
+            consumedMethods.add(ref.key());
+            String returnType = ref.md.getTypeAsString();
+            boolean list = isListType(returnType);
+            LinkedHashMap<String, FieldVal> fields = new LinkedHashMap<>();
+            ctx.callStack.add(key);
+            try {
+                String pojo = pojoReturn(returnType);
+                if (pojo != null) {
+                    String bindFrom = list ? listElementType(returnType) : returnType;
+                    expandObject(pojo, "", fields, 0, new HashMap<>(),
+                            bindTypeVars(bindFrom != null ? bindFrom : returnType));
+                } else {
+                    fields.putAll(extractFields(ref.md, ref.file, ctx.callStack));
+                }
+            } finally {
+                ctx.callStack.remove(key);
+            }
+            return fields;
+        }
+
+        void handlePut(MethodCallExpr mc, ExtractCtx ctx) {
+            ScopePath scope = scopePath(mc);
+            if (scope == null) {
+                return;
+            }
+            applyPut(mc, scope.var, scope.prefix, ctx);
+        }
+
+        void applyPut(MethodCallExpr mc, String var, String prefix, ExtractCtx ctx) {
+            if (mc.getArguments().isEmpty()) {
+                return;
+            }
             int line = lineOf(mc);
             int column = mc.getBegin().map(p -> p.column).orElse(0);
-            String doc = descriptionNear(file, line, column);
-            if (doc == null) {
-                doc = keyInfo.doc();
+            String doc = descriptionNear(ctx.file, line, column);
+            KeyInfo keyInfo = keyInfo(mc.getArgument(0));
+            String key;
+            if (keyInfo == null) {
+                // 动态 key：用 * 表示开放对象，避免整段字段静默丢失
+                ctx.dynamicVars.add(var);
+                key = prefix + "*";
+            } else {
+                key = prefix + keyInfo.key();
+                if (doc == null) {
+                    doc = keyInfo.doc();
+                }
             }
+            LinkedHashMap<String, FieldVal> target =
+                    ctx.vars.computeIfAbsent(var, k -> new LinkedHashMap<>());
             if (mc.getArguments().size() < 2) {
                 target.putIfAbsent(key, new FieldVal(line, "put", "string", null, doc, "low"));
                 return;
             }
             Expression val = mc.getArgument(1);
-            LinkedHashMap<String, FieldVal> nested = new LinkedHashMap<>();
-            if (val instanceof NameExpr ne && vars.containsKey(ne.getNameAsString())) {
-                nested.putAll(vars.get(ne.getNameAsString()));
-            } else if (val instanceof MethodCallExpr vmc && isMapOfCall(vmc)) {
-                nested.putAll(mapOfFields(vmc, file));
-            }
-            if (!nested.isEmpty()) {
-                for (Map.Entry<String, FieldVal> e : nested.entrySet()) {
-                    target.putIfAbsent(key + "." + e.getKey(), copy(e.getValue()));
-                }
-                return;
-            }
-            // List 值：把元素 Map 的字段挂到 items[] 下
-            LinkedHashMap<String, FieldVal> elems = null;
-            if (val instanceof NameExpr ne && listElems.containsKey(ne.getNameAsString())) {
-                elems = listElems.get(ne.getNameAsString());
-            } else if (val instanceof MethodCallExpr vmc && isListOfCall(vmc)) {
-                elems = new LinkedHashMap<>();
-                for (Expression arg : vmc.getArguments()) {
-                    if (arg instanceof MethodCallExpr inner && isMapOfCall(inner)) {
-                        elems.putAll(mapOfFields(inner, file));
-                        break;
-                    }
-                }
-            }
+            LinkedHashMap<String, FieldVal> elems =
+                    isListExpression(val, ctx) ? listElementFields(val, ctx, 0) : null;
             if (elems != null) {
                 String arrayPath = key + "[]";
-                target.putIfAbsent(arrayPath, new FieldVal(line, "put", "array", null, doc, "medium"));
+                target.putIfAbsent(arrayPath,
+                        new FieldVal(line, "put", "array", null, doc, "medium"));
                 for (Map.Entry<String, FieldVal> e : elems.entrySet()) {
                     target.putIfAbsent(arrayPath + "." + e.getKey(), copy(e.getValue()));
                 }
+                if (val instanceof NameExpr ne && ctx.listElems.containsKey(ne.getNameAsString())) {
+                    ctx.listPuts.add(new ListPut(var, key, ne.getNameAsString()));
+                }
                 return;
             }
-            // 对象值：展开类字段，形成多级结构
-            if (val instanceof NameExpr ne && objectVars.containsKey(ne.getNameAsString())) {
+            LinkedHashMap<String, FieldVal> nested = new LinkedHashMap<>();
+            if (expandValueInto(val, key, nested, ctx, 0)) {
                 target.putIfAbsent(key, new FieldVal(line, "put", "object", null, doc, "medium"));
-                LinkedHashMap<String, FieldVal> expanded = new LinkedHashMap<>();
-                expandObject(objectVars.get(ne.getNameAsString()), key, expanded, 0, new HashSet<>());
-                target.putAll(expanded);
+                target.putAll(nested);
+                if (val instanceof NameExpr ne && ctx.vars.containsKey(ne.getNameAsString())) {
+                    ctx.refPuts.add(new RefPut(var, key + ".", ne.getNameAsString()));
+                }
                 return;
             }
-            TypeInfo type = inferType(val);
-            target.putIfAbsent(key, new FieldVal(line, "put", type.type(), type.format(), doc, type.confidence()));
+            if (("computeIfAbsent".equals(mc.getNameAsString())
+                    || "putIfAbsent".equals(mc.getNameAsString())
+                    || "compute".equals(mc.getNameAsString())
+                    || "computeIfPresent".equals(mc.getNameAsString()))
+                    && (val instanceof LambdaExpr || isMapCreation(val))) {
+                target.putIfAbsent(key, new FieldVal(line, "put", "object", null, doc, "low"));
+                return;
+            }
+            TypeInfo type = inferType(val, ctx.varTypes);
+            target.putIfAbsent(key,
+                    new FieldVal(line, "put", type.type(), type.format(), doc, type.confidence()));
+        }
+
+        /** 支持 return new HashMap<>() {{ put("k", v); }} 这种双括号初始化 */
+        Output anonymousMap(ObjectCreationExpr oce, ExtractCtx ctx) {
+            if (oce.getAnonymousClassBody().isEmpty()) {
+                return null;
+            }
+            String var = "$anon@" + lineOf(oce);
+            if (ctx.vars.containsKey(var)) {
+                Output existed = new Output();
+                existed.var = var;
+                return existed;
+            }
+            ctx.vars.put(var, new LinkedHashMap<>());
+            for (com.github.javaparser.ast.body.BodyDeclaration<?> bd
+                    : oce.getAnonymousClassBody().get()) {
+                for (MethodCallExpr mc : bd.findAll(MethodCallExpr.class)) {
+                    String name = mc.getNameAsString();
+                    if (mc.getScope().isPresent()) {
+                        continue;
+                    }
+                    if (name.equals("put") || name.equals("putIfAbsent")
+                            || name.equals("replace") || name.equals("computeIfAbsent")) {
+                        applyPut(mc, var, "", ctx);
+                    }
+                }
+            }
+            Output out = new Output();
+            out.var = var;
+            return out;
+        }
+
+        /** 把值展开成以 prefix 开头的多级字段；返回 false 表示是普通标量 */
+        boolean expandValueInto(Expression val, String prefix, Map<String, FieldVal> out,
+                                ExtractCtx ctx, int depth) {
+            if (val == null || depth > 8) {
+                return false;
+            }
+            if (val instanceof EnclosedExpr en) {
+                return expandValueInto(en.getInner(), prefix, out, ctx, depth + 1);
+            }
+            if (val instanceof CastExpr ce) {
+                return expandValueInto(ce.getExpression(), prefix, out, ctx, depth + 1);
+            }
+            if (val instanceof NameExpr ne) {
+                String name = ne.getNameAsString();
+                if (ctx.vars.containsKey(name)) {
+                    for (Map.Entry<String, FieldVal> e : ctx.vars.get(name).entrySet()) {
+                        out.putIfAbsent(joinField(prefix, e.getKey()), copy(e.getValue()));
+                    }
+                    return true;
+                }
+                if (ctx.objectVars.containsKey(name)) {
+                    expandObject(ctx.objectVars.get(name), prefix, out, depth, new HashMap<>(),
+                            Collections.emptyMap());
+                    applyCtorBindings(name, prefix, out, ctx);
+                    return true;
+                }
+                String fieldType = ctx.varTypes.get(name);
+                if (fieldType != null) {
+                    String simple = simpleType(fieldType);
+                    if (classIndex.containsKey(simple)) {
+                        expandObject(simple, prefix, out, depth, new HashMap<>(),
+                                bindTypeVars(fieldType));
+                        applyCtorBindings(name, prefix, out, ctx);
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (val instanceof FieldAccessExpr fa) {
+                return expandValueInto(new NameExpr(fa.getNameAsString()), prefix, out, ctx, depth + 1);
+            }
+            if (val instanceof ObjectCreationExpr oce) {
+                String type = oce.getTypeAsString();
+                if (isMapType(type) || isListType(type)) {
+                    return true; // new HashMap<>() / new ArrayList<>()：结构已知但内容为空
+                }
+                String simple = simpleType(type);
+                if (classIndex.containsKey(simple)) {
+                    expandObject(simple, prefix, out, depth, new HashMap<>(), bindTypeVars(type));
+                    return true;
+                }
+                return false;
+            }
+            if (val instanceof MethodCallExpr mc) {
+                if (isMapOfCall(mc) || isSingleMapCall(mc)) {
+                    for (Map.Entry<String, FieldVal> e : mapOfFields(mc, ctx, depth + 1).entrySet()) {
+                        out.putIfAbsent(joinField(prefix, e.getKey()), copy(e.getValue()));
+                    }
+                    return true;
+                }
+                Expression mapWrapped = mapWrapperArg(mc);
+                if (mapWrapped != null) {
+                    return expandValueInto(mapWrapped, prefix, out, ctx, depth + 1);
+                }
+                if (isListOfCall(mc)) {
+                    return true;
+                }
+                CallShape shape = methodShape(mc, ctx, depth + 1);
+                if (shape != null && !shape.list) {
+                    for (Map.Entry<String, FieldVal> e : shape.fields.entrySet()) {
+                        out.putIfAbsent(joinField(prefix, e.getKey()), copy(e.getValue()));
+                    }
+                    return true;
+                }
+                return false;
+            }
+            return false;
+        }
+
+        /** List 值的元素字段；null 表示不是 List 表达式 */
+        /** 只有真正的 List 变量 / List.of 才按数组处理，避免把 new DTO() 误判成数组元素 */
+        boolean isListExpression(Expression val, ExtractCtx ctx) {
+            if (val == null) {
+                return false;
+            }
+            if (val instanceof EnclosedExpr en) {
+                return isListExpression(en.getInner(), ctx);
+            }
+            if (val instanceof CastExpr ce) {
+                return isListExpression(ce.getExpression(), ctx);
+            }
+            if (val instanceof NameExpr ne) {
+                return ctx.listElems.containsKey(ne.getNameAsString());
+            }
+            if (val instanceof FieldAccessExpr fa) {
+                return isListExpression(new NameExpr(fa.getNameAsString()), ctx);
+            }
+            if (val instanceof MethodCallExpr mc) {
+                Expression listWrapped = listWrapperArg(mc);
+                if (listWrapped != null) {
+                    return isListExpression(listWrapped, ctx);
+                }
+                if (isListOfCall(mc)) {
+                    return true;
+                }
+                CallShape shape = methodShape(mc, ctx, 0);
+                return shape != null && shape.list;
+            }
+            if (val instanceof ObjectCreationExpr oce) {
+                return isListType(oce.getTypeAsString());
+            }
+            return false;
+        }
+
+        LinkedHashMap<String, FieldVal> listElementFields(Expression val, ExtractCtx ctx, int depth) {
+            if (val == null || depth > 8) {
+                return null;
+            }
+            if (val instanceof EnclosedExpr en) {
+                return listElementFields(en.getInner(), ctx, depth + 1);
+            }
+            if (val instanceof CastExpr ce) {
+                return listElementFields(ce.getExpression(), ctx, depth + 1);
+            }
+            if (val instanceof NameExpr ne) {
+                String name = ne.getNameAsString();
+                if (ctx.listElems.containsKey(name)) {
+                    return copyAll(ctx.listElems.get(name));
+                }
+                if (ctx.objectVars.containsKey(name)) {
+                    return expandObjectVar(name, ctx.objectVars.get(name), ctx, depth + 1);
+                }
+                return null;
+            }
+            if (val instanceof FieldAccessExpr fa) {
+                return listElementFields(new NameExpr(fa.getNameAsString()), ctx, depth + 1);
+            }
+            if (val instanceof MethodCallExpr mc) {
+                if (isListOfCall(mc)) {
+                    LinkedHashMap<String, FieldVal> elems = new LinkedHashMap<>();
+                    for (Expression arg : mc.getArguments()) {
+                        LinkedHashMap<String, FieldVal> sub = listElementFields(arg, ctx, depth + 1);
+                        if (sub == null) {
+                            sub = new LinkedHashMap<>();
+                            if (!expandValueInto(arg, "", sub, ctx, depth + 1)) {
+                                continue;
+                            }
+                        }
+                        elems.putAll(sub);
+                    }
+                    return elems;
+                }
+                if (isMapOfCall(mc) || isSingleMapCall(mc)) {
+                    return mapOfFields(mc, ctx, depth + 1);
+                }
+                Expression listWrapped = listWrapperArg(mc);
+                if (listWrapped != null) {
+                    return listElementFields(listWrapped, ctx, depth + 1);
+                }
+                CallShape shape = methodShape(mc, ctx, depth + 1);
+                if (shape != null && shape.list) {
+                    return copyAll(shape.fields);
+                }
+                return null;
+            }
+            if (val instanceof ObjectCreationExpr oce) {
+                String type = oce.getTypeAsString();
+                if (isMapType(type) || isListType(type)) {
+                    return new LinkedHashMap<>();
+                }
+                String simple = simpleType(type);
+                if (classIndex.containsKey(simple)) {
+                    return expandObjectRelative(simple, ctx, depth + 1);
+                }
+                return null;
+            }
+            return null;
+        }
+
+        LinkedHashMap<String, FieldVal> expandObjectRelative(String type, ExtractCtx ctx, int depth) {
+            LinkedHashMap<String, FieldVal> tmp = new LinkedHashMap<>();
+            expandObject(type, "", tmp, depth, new HashMap<>(), Collections.emptyMap());
+            LinkedHashMap<String, FieldVal> out = new LinkedHashMap<>();
+            for (Map.Entry<String, FieldVal> e : tmp.entrySet()) {
+                out.put(trimDot(e.getKey()), copy(e.getValue()));
+            }
+            return out;
+        }
+
+        /** 展开变量对应的对象，并把构造实参里已知的 List 内容补到包装字段下 */
+        LinkedHashMap<String, FieldVal> expandObjectVar(String var, String type, ExtractCtx ctx, int depth) {
+            LinkedHashMap<String, FieldVal> tmp = new LinkedHashMap<>();
+            expandObject(type, "", tmp, depth, new HashMap<>(), Collections.emptyMap());
+            applyCtorBindings(var, "", tmp, ctx);
+            LinkedHashMap<String, FieldVal> out = new LinkedHashMap<>();
+            for (Map.Entry<String, FieldVal> e : tmp.entrySet()) {
+                out.put(trimDot(e.getKey()), copy(e.getValue()));
+            }
+            return out;
+        }
+
+        /**
+         * 记录 new PageUtils(list, total) 的构造实参：变量 -> 字段名 -> 实参表达式。
+         * 参数名与字段名一致时直接绑定；不一致时按“唯一 List 字段 + 唯一 List 实参”兜底。
+         */
+        void recordCtorArgs(String var, String simple, ObjectCreationExpr oce, ExtractCtx ctx) {
+            ClassRef ref = classIndex.get(simple);
+            if (ref == null || ref.cls == null) {
+                return;
+            }
+            ConstructorDeclaration ctor = null;
+            for (ConstructorDeclaration c : ref.cls.getConstructors()) {
+                if (c.getParameters().size() == oce.getArguments().size()) {
+                    ctor = c;
+                    break;
+                }
+            }
+            if (ctor == null) {
+                return;
+            }
+            List<String> fieldOrder = new ArrayList<>();
+            Map<String, String> fieldByParam = new HashMap<>();
+            Map<String, Boolean> isListField = new HashMap<>();
+            for (FieldDeclaration fd : ref.cls.getFields()) {
+                if (fd.isStatic()) {
+                    continue;
+                }
+                for (VariableDeclarator vd : fd.getVariables()) {
+                    MethodDeclaration getter = getterOf(ref.cls, vd.getNameAsString());
+                    String outName = aliasFrom(mergedAnnotations(fd, getter), vd.getNameAsString());
+                    fieldOrder.add(outName);
+                    fieldByParam.putIfAbsent(vd.getNameAsString(), outName);
+                    isListField.put(outName, isListType(vd.getTypeAsString()));
+                }
+            }
+            LinkedHashMap<String, Expression> bound = new LinkedHashMap<>();
+            for (int i = 0; i < ctor.getParameters().size(); i++) {
+                String outName = fieldByParam.get(ctor.getParameter(i).getNameAsString());
+                if (outName != null) {
+                    bound.put(outName, oce.getArgument(i));
+                }
+            }
+            List<String> freeListFields = new ArrayList<>();
+            for (String name : fieldOrder) {
+                if (Boolean.TRUE.equals(isListField.get(name)) && !bound.containsKey(name)) {
+                    freeListFields.add(name);
+                }
+            }
+            List<Expression> freeListArgs = new ArrayList<>();
+            for (int i = 0; i < ctor.getParameters().size(); i++) {
+                if (fieldByParam.containsKey(ctor.getParameter(i).getNameAsString())) {
+                    continue;
+                }
+                if (isListExpression(oce.getArgument(i), ctx)) {
+                    freeListArgs.add(oce.getArgument(i));
+                }
+            }
+            if (freeListFields.size() == 1 && freeListArgs.size() == 1) {
+                bound.put(freeListFields.get(0), freeListArgs.get(0));
+            }
+            if (!bound.isEmpty()) {
+                ctx.objectCtorArgs.put(var, bound);
+            }
+        }
+
+        /** 把构造实参解析出的 List 元素字段补到包装对象的数组节点下 */
+        void applyCtorBindings(String var, String prefix, Map<String, FieldVal> fields, ExtractCtx ctx) {
+            Map<String, Expression> bindings = ctx.objectCtorArgs.get(var);
+            if (bindings == null || bindings.isEmpty()) {
+                return;
+            }
+            for (Map.Entry<String, Expression> e : bindings.entrySet()) {
+                String arrayPath = joinField(prefix, e.getKey()) + "[]";
+                if (!fields.containsKey(arrayPath)) {
+                    continue;
+                }
+                boolean concrete = false;
+                for (String key : fields.keySet()) {
+                    if (key.startsWith(arrayPath + ".") && !key.equals(arrayPath + ".*")) {
+                        concrete = true;
+                        break;
+                    }
+                }
+                if (concrete) {
+                    continue;
+                }
+                LinkedHashMap<String, FieldVal> elems = listElementFields(e.getValue(), ctx, 0);
+                if (elems == null || elems.isEmpty()) {
+                    continue;
+                }
+                for (Map.Entry<String, FieldVal> elem : elems.entrySet()) {
+                    fields.putIfAbsent(arrayPath + "." + elem.getKey(), copy(elem.getValue()));
+                }
+            }
+        }
+
+        static String trimDot(String path) {
+            return path != null && path.startsWith(".") ? path.substring(1) : path;
+        }
+
+        static String joinField(String prefix, String name) {
+            return prefix == null || prefix.isEmpty() ? name : prefix + "." + name;
+        }
+
+        static LinkedHashMap<String, FieldVal> copyAll(Map<String, FieldVal> src) {
+            LinkedHashMap<String, FieldVal> out = new LinkedHashMap<>();
+            for (Map.Entry<String, FieldVal> e : src.entrySet()) {
+                out.put(e.getKey(), copy(e.getValue()));
+            }
+            return out;
         }
 
         static FieldVal copy(FieldVal v) {
             return new FieldVal(v.line, v.origin, v.type, v.format, v.description, v.confidence);
         }
 
-        void handleListAdd(MethodCallExpr mc, Map<String, LinkedHashMap<String, FieldVal>> vars,
-                           Map<String, LinkedHashMap<String, FieldVal>> listElems, Path file) {
-            String list = scopeName(mc);
-            if (list == null || !listElems.containsKey(list) || mc.getArguments().isEmpty()) {
+        void handlePutAll(MethodCallExpr mc, ExtractCtx ctx) {
+            ScopePath scope = scopePath(mc);
+            if (scope == null || mc.getArguments().isEmpty()) {
                 return;
             }
             Expression arg = mc.getArgument(0);
-            LinkedHashMap<String, FieldVal> elems = new LinkedHashMap<>();
-            if (arg instanceof NameExpr ne && vars.containsKey(ne.getNameAsString())) {
-                elems.putAll(vars.get(ne.getNameAsString()));
-            } else if (arg instanceof NameExpr ne && listElems.containsKey(ne.getNameAsString())) {
-                elems.putAll(listElems.get(ne.getNameAsString()));
-            } else if (arg instanceof MethodCallExpr inner && isMapOfCall(inner)) {
-                elems.putAll(mapOfFields(inner, file));
+            LinkedHashMap<String, FieldVal> src = mapFieldsOf(arg, ctx, 0);
+            if (src == null) {
+                return;
             }
-            listElems.get(list).putAll(elems);
+            LinkedHashMap<String, FieldVal> dst =
+                    ctx.vars.computeIfAbsent(scope.var, k -> new LinkedHashMap<>());
+            for (Map.Entry<String, FieldVal> e : src.entrySet()) {
+                dst.putIfAbsent(joinField(scope.prefix, e.getKey()), copy(e.getValue()));
+            }
+            // 变量来源记录延迟引用，先 putAll 后填充的 Map 也能补齐
+            if (arg instanceof NameExpr ne) {
+                ctx.refPuts.add(new RefPut(scope.var, scope.prefix, ne.getNameAsString()));
+            }
+        }
+
+        /** 解析 putAll 来源：变量、Map.of、匿名初始化、Map.copyOf 包装或方法返回值 */
+        LinkedHashMap<String, FieldVal> mapFieldsOf(Expression e, ExtractCtx ctx, int depth) {
+            if (e == null || depth > 8) {
+                return null;
+            }
+            if (e instanceof EnclosedExpr en) {
+                return mapFieldsOf(en.getInner(), ctx, depth + 1);
+            }
+            if (e instanceof CastExpr ce) {
+                return mapFieldsOf(ce.getExpression(), ctx, depth + 1);
+            }
+            if (e instanceof NameExpr ne) {
+                return ctx.vars.get(ne.getNameAsString());
+            }
+            if (e instanceof FieldAccessExpr fa) {
+                return ctx.vars.get(fa.getNameAsString());
+            }
+            if (e instanceof ObjectCreationExpr oce) {
+                Output anon = anonymousMap(oce, ctx);
+                return anon != null && anon.var != null ? ctx.vars.get(anon.var) : null;
+            }
+            if (e instanceof MethodCallExpr mce) {
+                if (isMapOfCall(mce) || isSingleMapCall(mce)) {
+                    return mapOfFields(mce, ctx, depth + 1);
+                }
+                Expression wrapped = mapWrapperArg(mce);
+                if (wrapped != null) {
+                    return mapFieldsOf(wrapped, ctx, depth + 1);
+                }
+                CallShape shape = methodShape(mce, ctx, depth + 1);
+                return shape != null && !shape.list ? shape.fields : null;
+            }
+            return null;
+        }
+
+        void handleListAdd(MethodCallExpr mc, ExtractCtx ctx) {
+            ScopePath scope = scopePath(mc);
+            if (scope == null || mc.getArguments().isEmpty()) {
+                return;
+            }
+            if (!ctx.listElems.containsKey(scope.var)) {
+                return;
+            }
+            Expression arg = mc.getArgument(0);
+            LinkedHashMap<String, FieldVal> elems = listElementFields(arg, ctx, 0);
+            if (elems != null) {
+                ctx.listElems.get(scope.var).putAll(elems);
+            }
+            if (arg instanceof NameExpr ne) {
+                if (ctx.vars.containsKey(ne.getNameAsString())
+                        || ctx.listElems.containsKey(ne.getNameAsString())) {
+                    ctx.listElemRefs.add(new ListElemRef(scope.var, ne.getNameAsString()));
+                }
+            }
+        }
+
+        static boolean isKeyedAccess(String name) {
+            return name.equals("get") || name.equals("getOrDefault")
+                    || name.equals("computeIfAbsent") || name.equals("putIfAbsent")
+                    || name.equals("remove");
+        }
+
+        /** 解析 put 的目标变量与链式 key 前缀，例如 root.get("page").put(...) -> page. */
+        ScopePath scopePath(MethodCallExpr mc) {
+            return scopePath(mc.getScope().orElse(null), 0);
+        }
+
+        ScopePath scopePath(Expression e, int depth) {
+            if (e == null || depth > 8) {
+                return null;
+            }
+            if (e instanceof EnclosedExpr en) {
+                return scopePath(en.getInner(), depth + 1);
+            }
+            if (e instanceof CastExpr ce) {
+                return scopePath(ce.getExpression(), depth + 1);
+            }
+            if (e instanceof NameExpr ne) {
+                return new ScopePath(ne.getNameAsString(), "");
+            }
+            if (e instanceof FieldAccessExpr fa) {
+                return new ScopePath(fa.getNameAsString(), "");
+            }
+            if (e instanceof MethodCallExpr inner) {
+                ScopePath base = scopePath(inner.getScope().orElse(null), depth + 1);
+                if (base == null) {
+                    return null;
+                }
+                if (isKeyedAccess(inner.getNameAsString()) && !inner.getArguments().isEmpty()) {
+                    KeyInfo ki = keyInfo(inner.getArgument(0));
+                    if (ki != null) {
+                        return new ScopePath(base.var, base.prefix + ki.key() + ".");
+                    }
+                }
+                return base;
+            }
+            return null;
         }
 
         /** 递归展开普通 Java 对象（含 record）的字段，最多三层，遇到环就停 */
         void expandObject(String typeName, String prefix, Map<String, FieldVal> out,
-                          int depth, Set<String> visited) {
+                          int depth, Map<String, Integer> visited) {
             expandObject(typeName, prefix, out, depth, visited, Collections.emptyMap());
         }
 
         void expandObject(String typeName, String prefix, Map<String, FieldVal> out,
-                          int depth, Set<String> visited, Map<String, String> typeVars) {
-            if (depth > 3 || !visited.add(typeName)) {
+                          int depth, Map<String, Integer> visited, Map<String, String> typeVars) {
+            int seen = visited.getOrDefault(typeName, 0);
+            // 同一类型允许在一条路径上出现两次：既能展开 children / List<Self> 的一层，
+            // 又不会因自引用无限递归
+            if (depth > 8 || seen >= 2) {
                 return;
             }
+            Map<String, Integer> path = new HashMap<>(visited);
+            path.put(typeName, seen + 1);
             ClassRef ref = classIndex.get(typeName);
             if (ref == null) {
                 return;
@@ -1351,12 +3045,26 @@ public final class MapPeek {
                     for (VariableDeclarator vd : fd.getVariables()) {
                         List<AnnotationExpr> anns = mergedAnnotations(fd, getter);
                         String fieldName = aliasFrom(anns, vd.getNameAsString());
+                        String fieldType = resolveTypeVariable(stripWildcard(vd.getTypeAsString()), typeVars);
+                        // 第二层同类实体不再继续展开自引用字段，避免 children.*.children 这类组合爆炸
+                        if (seen >= 1 && referencesType(fieldType, typeName)) {
+                            continue;
+                        }
                         String doc = descriptionFrom(anns,
                                 fd.getJavadocComment().map(c -> cleanComment(c.getContent())).orElse(null),
                                 ref.file, lineOf(vd), vd.getBegin().map(p -> p.column).orElse(0));
-                        addExpandedField(fieldName, resolveTypeVariable(vd.getTypeAsString(), typeVars),
+                        addExpandedField(fieldName, fieldType,
                                 doc, requiredFrom(anns), lineOf(vd), ref.file,
-                                prefix, out, depth, visited);
+                                prefix, out, depth, path);
+                    }
+                }
+                // 继承字段：子类字段优先，父类只补缺
+                for (ClassOrInterfaceType ext : ref.cls.getExtendedTypes()) {
+                    String extType = resolveTypeVariable(ext.asString(), typeVars);
+                    String extSimple = simpleType(extType);
+                    if (classIndex.containsKey(extSimple)) {
+                        expandObject(extSimple, prefix, out, depth + 1, path,
+                                bindTypeVars(extType));
                     }
                 }
                 return;
@@ -1365,45 +3073,119 @@ public final class MapPeek {
                 for (Parameter p : ref.rec.getParameters()) {
                     List<AnnotationExpr> anns = p.getAnnotations();
                     String fieldName = aliasFrom(anns, p.getNameAsString());
+                    String fieldType = resolveTypeVariable(stripWildcard(p.getTypeAsString()), typeVars);
+                    if (seen >= 1 && referencesType(fieldType, typeName)) {
+                        continue;
+                    }
                     String doc = descriptionFrom(anns, recordParamDoc(ref.rec, p.getNameAsString()),
                             ref.file, lineOf(p), p.getBegin().map(x -> x.column).orElse(0));
-                    addExpandedField(fieldName, resolveTypeVariable(p.getTypeAsString(), typeVars),
+                    addExpandedField(fieldName, fieldType,
                             doc, requiredFrom(anns), lineOf(p), ref.file,
-                            prefix, out, depth, visited);
+                            prefix, out, depth, path);
                 }
             }
         }
 
         void addExpandedField(String fieldName, String fieldType, String doc, boolean required,
                               int line, Path file, String prefix, Map<String, FieldVal> out,
-                              int depth, Set<String> visited) {
+                              int depth, Map<String, Integer> visited) {
             String confidence = doc == null ? "medium" : "high";
-            String path = prefix + "." + fieldName;
-            if (isListType(fieldType)) {
-                String inner = genericInner(fieldType);
-                String arrayPath = path + "[]";
-                FieldVal fv = new FieldVal(line, "object", "array", null, doc, confidence);
-                fv.file = rel(file);
-                fv.required = required;
-                out.putIfAbsent(arrayPath, fv);
-                if (inner != null) {
-                    String innerSimple = simpleType(inner);
-                    if (classIndex.containsKey(innerSimple)) {
-                        expandObject(innerSimple, arrayPath, out, depth + 1, new HashSet<>(visited),
-                                bindTypeVars(inner));
-                    }
+            String path = prefix.isEmpty() ? fieldName : prefix + "." + fieldName;
+            addTypeShape(path, fieldType, doc, required, line, file, out, depth, visited,
+                    confidence, true);
+        }
+
+        /** 方法体没解析出字段时，按声明类型补出结构：Map 给 *，List 给元素字段，DTO 给字段 */
+        void fillShapeFromType(String type, Map<String, FieldVal> out, ExtractCtx ctx) {
+            fillShapeFromType(type, out, ctx, 0);
+        }
+
+        void fillShapeFromType(String type, Map<String, FieldVal> out, ExtractCtx ctx, int depth) {
+            if (type == null || depth > 8 || !out.isEmpty()) {
+                return;
+            }
+            type = stripWildcard(type);
+            String unwrapped = unwrapTransparentType(type);
+            if (unwrapped != null) {
+                fillShapeFromType(unwrapped, out, ctx, depth + 1);
+                return;
+            }
+            if (isListType(type)) {
+                String elem = listElementType(type);
+                if (elem != null) {
+                    fillShapeFromType(elem, out, ctx, depth + 1);
                 }
                 return;
             }
-            TypeInfo ti = fromJavaType(fieldType, "medium");
-            FieldVal fv = new FieldVal(line, "object", ti.type(), ti.format(), doc, confidence);
-            fv.file = rel(file);
-            fv.required = required;
-            out.putIfAbsent(path, fv);
-            String simple = simpleType(fieldType);
-            if (!isMapType(fieldType) && classIndex.containsKey(simple)) {
-                expandObject(simple, path, out, depth + 1, new HashSet<>(visited),
-                        bindTypeVars(fieldType));
+            if (isMapType(type)) {
+                String valueType = mapValueType(type);
+                addTypeShape("*", valueType == null ? "Object" : valueType, null, false, 0,
+                        ctx.file, out, 0, new HashMap<>(), "low", true);
+                return;
+            }
+            String simple = simpleType(type);
+            if (classIndex.containsKey(simple)) {
+                expandObject(simple, "", out, 0, new HashMap<>(), bindTypeVars(type));
+                return;
+            }
+            // Result<Map<...>> 这类源码外的包装：沿泛型向内找真正承载数据的类型
+            String inner = genericInner(type);
+            if (inner != null) {
+                fillShapeFromType(inner, out, ctx, depth + 1);
+            }
+        }
+
+        /** 统一展开字段类型：普通类、数组、集合、Map 值结构 */
+        void addTypeShape(String path, String type, String doc, boolean required, int line, Path file,
+                          Map<String, FieldVal> out, int depth, Map<String, Integer> visited,
+                          String confidence, boolean emitSelf) {
+            type = stripWildcard(type);
+            String unwrapped = unwrapTransparentType(type);
+            if (unwrapped != null) {
+                addTypeShape(path, unwrapped, doc, required, line, file, out, depth + 1,
+                        visited, confidence, emitSelf);
+                return;
+            }
+            if (isListType(type)) {
+                String inner = listElementType(type);
+                FieldVal array = new FieldVal(line, "object", "array", null, doc, confidence);
+                array.file = rel(file);
+                array.required = required;
+                out.putIfAbsent(path + "[]", array);
+                if (inner != null) {
+                    addTypeShape(path + "[]", inner, doc, required, line, file, out, depth + 1,
+                            visited, confidence, false);
+                }
+                return;
+            }
+            if (isMapType(type)) {
+                if (emitSelf) {
+                    FieldVal map = new FieldVal(line, "object", "object", null, doc, confidence);
+                    map.file = rel(file);
+                    map.required = required;
+                    out.putIfAbsent(path, map);
+                }
+                String valueType = mapValueType(type);
+                if (valueType == null) {
+                    out.putIfAbsent(joinField(path, "*"),
+                            new FieldVal(line, "object", "object", null, doc, "low"));
+                } else {
+                    addTypeShape(joinField(path, "*"), valueType, doc, required, line, file, out,
+                            depth + 1, visited, confidence, true);
+                }
+                return;
+            }
+            TypeInfo ti = fromJavaType(type, "medium");
+            if (emitSelf) {
+                FieldVal fv = new FieldVal(line, "object", ti.type(), ti.format(), doc, confidence);
+                fv.file = rel(file);
+                fv.required = required;
+                out.putIfAbsent(path, fv);
+            }
+            String simple = simpleType(type);
+            if (classIndex.containsKey(simple)) {
+                expandObject(simple, path, out, depth + 1, new HashMap<>(visited),
+                        bindTypeVars(type));
             }
         }
 
@@ -1989,7 +3771,7 @@ public final class MapPeek {
             return info == null ? null : info.key();
         }
 
-        LinkedHashMap<String, FieldVal> mapOfFields(MethodCallExpr mc, Path file) {
+        LinkedHashMap<String, FieldVal> mapOfFields(MethodCallExpr mc, ExtractCtx ctx, int depth) {
             LinkedHashMap<String, FieldVal> out = new LinkedHashMap<>();
             int line = lineOf(mc);
             if (mc.getNameAsString().equals("ofEntries")) {
@@ -1997,46 +3779,95 @@ public final class MapPeek {
                     if (arg instanceof MethodCallExpr entry
                             && entry.getNameAsString().equals("entry")
                             && entry.getArguments().size() >= 2) {
-                        KeyInfo keyInfo = keyInfo(entry.getArgument(0));
-                        if (keyInfo == null) {
-                            continue;
-                        }
-                        int entryLine = lineOf(entry);
-                        int column = entry.getBegin().map(p -> p.column).orElse(0);
-                        String doc = descriptionNear(file, entryLine, column);
-                        TypeInfo type = inferType(entry.getArgument(1));
-                        out.putIfAbsent(keyInfo.key(), new FieldVal(entryLine, "mapof",
-                                type.type(), type.format(),
-                                doc != null ? doc : keyInfo.doc(), type.confidence()));
+                        addMapEntry(out, entry.getArgument(0), entry.getArgument(1),
+                                lineOf(entry), ctx, depth);
                     }
                 }
+            } else if (isSingleMapCall(mc) && mc.getArguments().size() >= 2) {
+                addMapEntry(out, mc.getArgument(0), mc.getArgument(1), line, ctx, depth);
             } else {
                 for (int i = 0; i + 1 < mc.getArguments().size(); i += 2) {
-                    KeyInfo keyInfo = keyInfo(mc.getArgument(i));
-                    if (keyInfo == null) {
-                        continue;
-                    }
-                    TypeInfo type = inferType(mc.getArgument(i + 1));
-                    out.putIfAbsent(keyInfo.key(), new FieldVal(line, "mapof",
-                            type.type(), type.format(), keyInfo.doc(), type.confidence()));
+                    addMapEntry(out, mc.getArgument(i), mc.getArgument(i + 1), line, ctx, depth);
                 }
             }
             return out;
+        }
+
+        /** Map.of / singletonMap 的单个条目，值可以是嵌套 Map.of、new DTO、List、变量等 */
+        void addMapEntry(Map<String, FieldVal> out, Expression keyExpr, Expression value,
+                         int line, ExtractCtx ctx, int depth) {
+            KeyInfo keyInfo = keyInfo(keyExpr);
+            if (keyInfo == null) {
+                return;
+            }
+            String key = keyInfo.key();
+            // List 必须先于对象展开判断：List.of(...) 也会被 expandValueInto 当成已处理
+            LinkedHashMap<String, FieldVal> elems =
+                    isListExpression(value, ctx) ? listElementFields(value, ctx, depth + 1) : null;
+            if (elems != null) {
+                String arrayPath = key + "[]";
+                out.putIfAbsent(arrayPath, new FieldVal(line, "mapof", "array", null,
+                        keyInfo.doc(), "medium"));
+                for (Map.Entry<String, FieldVal> e : elems.entrySet()) {
+                    out.putIfAbsent(arrayPath + "." + e.getKey(), copy(e.getValue()));
+                }
+                return;
+            }
+            if (expandValueInto(value, key, out, ctx, depth + 1)) {
+                out.putIfAbsent(key, new FieldVal(line, "mapof", "object", null,
+                        keyInfo.doc(), "medium"));
+                return;
+            }
+            TypeInfo type = inferType(value, ctx.varTypes);
+            out.putIfAbsent(key, new FieldVal(line, "mapof", type.type(), type.format(),
+                    keyInfo.doc(), type.confidence()));
         }
 
         static boolean isMapOfCall(MethodCallExpr mc) {
             String name = mc.getNameAsString();
             String scope = mc.getScope().map(Object::toString).orElse("");
             if (name.equals("ofEntries")) {
-                return scope.endsWith("Map");
+                return isMapType(scope);
             }
-            return name.equals("of") && (scope.endsWith("Map") || scope.equals("Map"));
+            return name.equals("of") && isMapType(scope);
+        }
+
+        static boolean isSingleMapCall(MethodCallExpr mc) {
+            String name = mc.getNameAsString();
+            String scope = mc.getScope().map(Object::toString).orElse("");
+            return (name.equals("singletonMap") || name.equals("singleton"))
+                    && (isMapType(scope) || scope.equals("Collections"));
+        }
+
+        /** Map.copyOf / Collections.unmodifiableMap 等包装，取出被包装的表达式 */
+        static Expression mapWrapperArg(MethodCallExpr mc) {
+            if (mc.getArguments().size() != 1) {
+                return null;
+            }
+            String name = mc.getNameAsString();
+            String scope = mc.getScope().map(Object::toString).orElse("");
+            boolean matched = name.equals("copyOf") || name.equals("unmodifiableMap")
+                    || name.equals("synchronizedMap") || name.equals("checkedMap");
+            return matched && (isMapType(scope) || scope.equals("Collections"))
+                    ? mc.getArgument(0) : null;
+        }
+
+        /** List.copyOf / Collections.unmodifiableList 等包装，取出被包装的表达式 */
+        static Expression listWrapperArg(MethodCallExpr mc) {
+            if (mc.getArguments().size() != 1) {
+                return null;
+            }
+            String name = mc.getNameAsString();
+            String scope = mc.getScope().map(Object::toString).orElse("");
+            boolean matched = name.equals("copyOf") || name.equals("unmodifiableList")
+                    || name.equals("synchronizedList") || name.equals("checkedList");
+            return matched && (isListType(scope) || scope.equals("Collections")
+                    || scope.equals("Arrays")) ? mc.getArgument(0) : null;
         }
 
         static boolean isMapCreation(Expression e) {
             if (e instanceof ObjectCreationExpr oce) {
-                String t = oce.getTypeAsString();
-                return t.contains("HashMap") || t.contains("Map") || t.contains("TreeMap");
+                return isMapType(oce.getTypeAsString());
             }
             if (e instanceof MethodCallExpr mc) {
                 if (isMapOfCall(mc)) {
@@ -2063,32 +3894,179 @@ public final class MapPeek {
             return null;
         }
 
-        static boolean isMapType(String type) {
+        static final Set<String> MAP_TYPE_NAMES = Set.of(
+                "Map", "HashMap", "LinkedHashMap", "TreeMap", "Hashtable", "Properties",
+                "ConcurrentMap", "ConcurrentHashMap", "SortedMap", "NavigableMap",
+                "JSONObject", "ModelMap");
+        static final Set<String> LIST_TYPE_NAMES = Set.of(
+                "List", "ArrayList", "LinkedList", "Vector", "Stack",
+                "Set", "HashSet", "LinkedHashSet", "TreeSet", "SortedSet", "NavigableSet",
+                "Collection", "Iterable", "CopyOnWriteArrayList", "CopyOnWriteArraySet",
+                "Queue", "Deque", "ArrayDeque", "PriorityQueue");
+
+        /** 去掉泛型、包名和数组后缀，只留类名 */
+        static String rawType(String type) {
             if (type == null) {
-                return false;
+                return "";
             }
-            return type.contains("Map") || type.contains("JSONObject") || type.contains("ModelMap");
+            String s = type.trim().replaceAll("<.*>", "").trim();
+            while (s.endsWith("[]")) {
+                s = s.substring(0, s.length() - 2).trim();
+            }
+            int dot = s.lastIndexOf('.');
+            return dot >= 0 ? s.substring(dot + 1) : s;
+        }
+
+        static boolean isArrayType(String type) {
+            return type != null && type.trim().endsWith("[]");
+        }
+
+        static boolean isMapType(String type) {
+            return MAP_TYPE_NAMES.contains(rawType(type));
         }
 
         static boolean isListType(String type) {
-            return type != null && (type.contains("List") || type.contains("Set") || type.contains("Collection"));
+            return isArrayType(type) || LIST_TYPE_NAMES.contains(rawType(type));
+        }
+
+        /** 泛型参数或数组元素里是否包含 Map，用于 Result<Map> / List<Map> 这类包装类型 */
+        static boolean containsMapType(String type) {
+            if (type == null) {
+                return false;
+            }
+            if (isMapType(type)) {
+                return true;
+            }
+            if (isArrayType(type)) {
+                return containsMapType(listElementType(type));
+            }
+            for (String arg : genericArgs(type)) {
+                if (containsMapType(arg)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** 在返回类型及其泛型参数里找 Map，用于 Result<Map<...>> / List<Map<...>> */
+        static String findMapType(String type) {
+            if (type == null) {
+                return null;
+            }
+            if (isMapType(type)) {
+                return type;
+            }
+            for (String arg : genericArgs(type)) {
+                String found = findMapType(arg);
+                if (found != null) {
+                    return found;
+                }
+            }
+            return null;
+        }
+
+        static List<String> genericArgs(String type) {
+            if (type == null) {
+                return List.of();
+            }
+            int open = type.indexOf('<');
+            int close = type.lastIndexOf('>');
+            if (open < 0 || close <= open) {
+                return List.of();
+            }
+            return splitGenerics(type.substring(open + 1, close));
+        }
+
+        static String mapValueType(String type) {
+            List<String> args = genericArgs(type);
+            return args.size() >= 2 ? stripWildcard(args.get(1)) : null;
+        }
+
+        static String listElementType(String type) {
+            if (type == null) {
+                return null;
+            }
+            if (isArrayType(type)) {
+                String t = type.trim();
+                return stripWildcard(t.substring(0, t.length() - 2).trim());
+            }
+            List<String> args = genericArgs(type);
+            return args.isEmpty() ? null : stripWildcard(args.get(0));
+        }
+
+        /** 去掉泛型通配符：? extends Order / ? super Order / ? 都还原成可展开的类型 */
+        static String stripWildcard(String type) {
+            if (type == null) {
+                return null;
+            }
+            String t = type.trim();
+            if (!t.startsWith("?")) {
+                return type;
+            }
+            String rest = t.substring(1).trim();
+            if (rest.startsWith("extends")) {
+                return rest.substring("extends".length()).trim();
+            }
+            if (rest.startsWith("super")) {
+                return rest.substring("super".length()).trim();
+            }
+            return "Object";
         }
 
         static boolean isListOfCall(MethodCallExpr mc) {
             String scope = mc.getScope().map(Object::toString).orElse("");
             String name = mc.getNameAsString();
-            return (scope.endsWith("List") || scope.endsWith("Arrays") || scope.endsWith("Collections"))
+            return (isListType(scope) || scope.equals("Arrays") || scope.equals("Collections"))
                     && (name.equals("of") || name.equals("asList") || name.equals("singletonList"));
         }
 
-        /** 去掉泛型与包名，只留类名 */
+        /** 去掉泛型、包名与数组后缀，只留类名 */
         static String simpleType(String type) {
-            if (type == null) {
-                return "";
+            return rawType(type);
+        }
+
+        /** 透明包装类型：字段是 Optional<Order> 时直接展开 Order，而不是只给 object */
+        static final Set<String> TRANSPARENT_WRAPPERS = Set.of("Optional", "ResponseEntity",
+                "HttpEntity", "Callable", "CompletionStage", "CompletableFuture", "Future");
+
+        /** 字段类型是否直接或通过 List/Map/数组引用指定实体 */
+        static boolean referencesType(String type, String typeName) {
+            if (type == null || typeName == null) {
+                return false;
             }
-            String s = type.replaceAll("<.*>", "").trim();
-            int dot = s.lastIndexOf('.');
-            return dot >= 0 ? s.substring(dot + 1) : s;
+            String simple = simpleType(type);
+            if (simple.equals(typeName)) {
+                return true;
+            }
+            if (isArrayType(type)) {
+                return referencesType(listElementType(type), typeName);
+            }
+            for (String arg : genericArgs(type)) {
+                if (referencesType(arg, typeName)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        static String unwrapTransparentType(String type) {
+            if (type == null || !TRANSPARENT_WRAPPERS.contains(simpleType(type))) {
+                return null;
+            }
+            return genericInnerRaw(type);
+        }
+
+        /** 取泛型内部类型，保留嵌套泛型，例如 Optional<Page<Order>> -> Page<Order> */
+        static String genericInnerRaw(String type) {
+            if (type == null) {
+                return null;
+            }
+            int open = type.indexOf('<');
+            int close = type.lastIndexOf('>');
+            if (open < 0 || close <= open) {
+                return null;
+            }
+            return type.substring(open + 1, close).trim();
         }
 
         static String genericInner(String type) {
@@ -2388,6 +4366,10 @@ public final class MapPeek {
 
         /** 尽力推断字段类型，失败降级为 string + low，绝不猜 */
         TypeInfo inferType(Expression e) {
+            return inferType(e, Collections.emptyMap());
+        }
+
+        TypeInfo inferType(Expression e, Map<String, String> varTypes) {
             if (e == null) {
                 return UNKNOWN_TYPE;
             }
@@ -2407,13 +4389,21 @@ public final class MapPeek {
                 return new TypeInfo("string", null, "high");
             }
             if (e instanceof EnclosedExpr en) {
-                return inferType(en.getInner());
+                return inferType(en.getInner(), varTypes);
             }
             if (e instanceof CastExpr ce) {
                 return fromJavaType(ce.getTypeAsString(), "medium");
             }
             if (e instanceof ObjectCreationExpr oce) {
                 return fromJavaType(oce.getTypeAsString(), "medium");
+            }
+            if (e instanceof NameExpr ne) {
+                String type = varTypes.get(ne.getNameAsString());
+                return type == null ? UNKNOWN_TYPE : fromJavaType(type, "medium");
+            }
+            if (e instanceof ConditionalExpr cond) {
+                TypeInfo left = inferType(cond.getThenExpr(), varTypes);
+                return "high".equals(left.confidence()) ? left : UNKNOWN_TYPE;
             }
             if (e instanceof MethodCallExpr mc) {
                 String n = mc.getNameAsString();
@@ -2436,7 +4426,7 @@ public final class MapPeek {
                         && (be.getLeft() instanceof StringLiteralExpr || be.getRight() instanceof StringLiteralExpr)) {
                     return new TypeInfo("string", null, "medium");
                 }
-                TypeInfo left = inferType(be.getLeft());
+                TypeInfo left = inferType(be.getLeft(), varTypes);
                 return "high".equals(left.confidence()) ? left : UNKNOWN_TYPE;
             }
             return UNKNOWN_TYPE;
@@ -2468,6 +4458,229 @@ public final class MapPeek {
                 default:
                     return new TypeInfo("object", null, "low");
             }
+        }
+
+        // ---------- 接口路径前缀 ----------
+
+        static final List<String> CONFIG_NAMES = List.of(
+                "application.properties", "application.yml", "application.yaml",
+                "bootstrap.properties", "bootstrap.yml", "bootstrap.yaml");
+
+        static final Pattern PLACEHOLDER = Pattern.compile("\\$\\{([^}]+)}");
+
+        /** 读取项目 application / bootstrap 配置，计算 context-path + servlet-path 前缀 */
+        void loadEndpointPrefix() {
+            Path root = null;
+            if (!args.resolveDirs.isEmpty()) {
+                Path first = args.resolveDirs.get(0);
+                root = Files.isDirectory(first) ? first : first.getParent();
+            }
+            if (root != null) {
+                for (Path file : configFiles(root)) {
+                    if (file.getFileName().toString().endsWith(".properties")) {
+                        parseProperties(file, projectProperties);
+                    } else {
+                        parseYaml(file, projectProperties);
+                    }
+                }
+            }
+            String context = firstNonBlank(
+                    resolveValue(projectProperties.get("server.servlet.context-path")),
+                    resolveValue(projectProperties.get("server.context-path")));
+            String servlet = resolveValue(projectProperties.get("spring.mvc.servlet.path"));
+            if ("/".equals(context)) {
+                context = "";
+            }
+            if ("/".equals(servlet)) {
+                servlet = "";
+            }
+            endpointPrefix = context.isEmpty() && servlet.isEmpty() ? "" : joinPath(context, servlet);
+        }
+
+        /** 常见位置：根目录、src/main/resources、各模块的 src/main/resources */
+        static List<Path> configFiles(Path root) {
+            List<Path> out = new ArrayList<>();
+            addConfigs(out, root);
+            addConfigs(out, root.resolve("src/main/resources"));
+            addConfigs(out, root.resolve("src/main/resources/config"));
+            if (Files.isDirectory(root)) {
+                try (Stream<Path> dirs = Files.list(root)) {
+                    dirs.filter(Files::isDirectory)
+                            .filter(d -> !isIgnored(d))
+                            .sorted()
+                            .forEach(d -> {
+                                addConfigs(out, d);
+                                addConfigs(out, d.resolve("src/main/resources"));
+                                addConfigs(out, d.resolve("src/main/resources/config"));
+                            });
+                } catch (IOException ignored) {
+                    // 目录不可读时按无前缀处理
+                }
+            }
+            return out;
+        }
+
+        static void addConfigs(List<Path> out, Path dir) {
+            for (String name : CONFIG_NAMES) {
+                Path file = dir.resolve(name);
+                if (Files.isRegularFile(file) && !out.contains(file)) {
+                    out.add(file);
+                }
+            }
+        }
+
+        static void parseProperties(Path file, Map<String, String> out) {
+            try {
+                for (String raw : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                    String line = stripBom(raw).trim();
+                    if (line.isEmpty() || line.startsWith("#") || line.startsWith("!")) {
+                        continue;
+                    }
+                    int sep = -1;
+                    for (int i = 0; i < line.length(); i++) {
+                        char c = line.charAt(i);
+                        if (c == '=' || c == ':') {
+                            sep = i;
+                            break;
+                        }
+                    }
+                    if (sep <= 0) {
+                        continue;
+                    }
+                    String key = line.substring(0, sep).trim();
+                    String value = line.substring(sep + 1).trim();
+                    if (!key.isEmpty() && !value.isEmpty()) {
+                        out.putIfAbsent(key, unquoteConfig(value));
+                    }
+                }
+            } catch (IOException ignored) {
+                // 单个配置文件读取失败不影响扫描
+            }
+        }
+
+        /** 轻量 YAML 解析：按缩进还原 server.servlet.context-path 这类嵌套键，不引入额外依赖 */
+        static void parseYaml(Path file, Map<String, String> out) {
+            List<String> keys = new ArrayList<>();
+            List<Integer> indents = new ArrayList<>();
+            try {
+                for (String raw : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                    String line = stripBom(raw).replace('\t', ' ');
+                    String trimmed = line.trim();
+                    if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                        continue;
+                    }
+                    if (trimmed.equals("---")) {
+                        keys.clear();
+                        indents.clear();
+                        continue;
+                    }
+                    if (trimmed.startsWith("- ")) {
+                        continue;
+                    }
+                    int indent = 0;
+                    while (indent < line.length() && line.charAt(indent) == ' ') {
+                        indent++;
+                    }
+                    String content = stripComment(line.substring(indent).trim());
+                    int colon = content.indexOf(':');
+                    if (colon <= 0) {
+                        continue;
+                    }
+                    String key = unquoteConfig(content.substring(0, colon).trim());
+                    String value = content.substring(colon + 1).trim();
+                    while (!indents.isEmpty() && indents.get(indents.size() - 1) >= indent) {
+                        indents.remove(indents.size() - 1);
+                        keys.remove(keys.size() - 1);
+                    }
+                    keys.add(key);
+                    indents.add(indent);
+                    if (!value.isEmpty()) {
+                        out.putIfAbsent(String.join(".", keys), unquoteConfig(value));
+                    }
+                }
+            } catch (IOException ignored) {
+                // 单个配置文件读取失败不影响扫描
+            }
+        }
+
+        /** 去掉行尾注释，跳过引号内的 # */
+        static String stripComment(String text) {
+            boolean single = false;
+            boolean dbl = false;
+            for (int i = 0; i < text.length(); i++) {
+                char c = text.charAt(i);
+                if (c == '\'' && !dbl) {
+                    single = !single;
+                } else if (c == '"' && !single) {
+                    dbl = !dbl;
+                } else if (c == '#' && !single && !dbl
+                        && (i == 0 || Character.isWhitespace(text.charAt(i - 1)))) {
+                    return text.substring(0, i).trim();
+                }
+            }
+            return text;
+        }
+
+        static String stripBom(String text) {
+            return !text.isEmpty() && text.charAt(0) == '\uFEFF' ? text.substring(1) : text;
+        }
+
+        static String unquoteConfig(String value) {
+            String text = value.trim();
+            if (text.length() >= 2) {
+                char first = text.charAt(0);
+                char last = text.charAt(text.length() - 1);
+                if ((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
+                    return text.substring(1, text.length() - 1);
+                }
+            }
+            return text;
+        }
+
+        /** 解析 ${key} / ${key:default} 占位符，最多递归 5 层，未定义的保持原样 */
+        String resolveValue(String raw) {
+            return resolveValue(projectProperties, raw, 0);
+        }
+
+        static String resolveValue(Map<String, String> props, String raw, int depth) {
+            if (raw == null || raw.isEmpty() || depth > 5) {
+                return raw == null ? "" : raw;
+            }
+            Matcher matcher = PLACEHOLDER.matcher(raw);
+            StringBuilder sb = new StringBuilder();
+            boolean changed = false;
+            while (matcher.find()) {
+                String expr = matcher.group(1);
+                String key = expr;
+                String fallback = "";
+                int colon = expr.indexOf(':');
+                if (colon >= 0) {
+                    key = expr.substring(0, colon);
+                    fallback = expr.substring(colon + 1);
+                }
+                String replacement = props.get(key.trim());
+                if (replacement == null || replacement.isBlank()) {
+                    replacement = fallback;
+                }
+                if (replacement == null || replacement.isEmpty()) {
+                    matcher.appendReplacement(sb, Matcher.quoteReplacement(matcher.group()));
+                } else {
+                    changed = true;
+                    matcher.appendReplacement(sb,
+                            Matcher.quoteReplacement(resolveValue(props, replacement, depth + 1)));
+                }
+            }
+            matcher.appendTail(sb);
+            return changed ? sb.toString().trim() : raw.trim();
+        }
+
+        static String firstNonBlank(String... values) {
+            for (String value : values) {
+                if (value != null && !value.isBlank()) {
+                    return value;
+                }
+            }
+            return "";
         }
 
         static String classBasePath(ClassOrInterfaceDeclaration cls) {
@@ -2542,12 +4755,15 @@ public final class MapPeek {
         }
 
         String rel(Path p) {
-            try {
-                return args.resolveDir.toAbsolutePath().relativize(p.toAbsolutePath())
-                        .toString().replace('\\', '/');
-            } catch (RuntimeException e) {
-                return p.toString().replace('\\', '/');
+            Path abs = p.toAbsolutePath();
+            for (Path root : args.resolveDirs) {
+                try {
+                    return root.toAbsolutePath().relativize(abs).toString().replace('\\', '/');
+                } catch (RuntimeException ignored) {
+                    // 不同盘符时尝试下一个根目录
+                }
             }
+            return p.toString().replace('\\', '/');
         }
 
         static String brief(Exception e) {
@@ -2586,29 +4802,41 @@ public final class MapPeek {
             Exporters.write(outDir, r, formats);
         }
 
-        /** 供 IDE 页面编辑的字段清单，人工填写的说明与标题会在下次扫描时回填 */
+        /** 供 IDE 页面编辑的字段清单，人工填写的说明、标题与增删会在下次扫描时回填 */
         String buildEditCsv(Report r) {
             StringBuilder sb = new StringBuilder(
-                    "apiKey,direction,field,type,required,confidence,description,summary\n");
+                    "apiKey,direction,field,type,required,confidence,description,summary,deleted,rootArray,endpoint,endpointEdited\n");
             for (ApiModel a : r.apis) {
                 if (a.mapIn) {
-                    appendEditRows(sb, a, "request", a.requestFields);
+                    appendEditRows(sb, a, "request", a.requestFields, false, a.requestArrayDepth);
+                    appendEditRows(sb, a, "request", a.deletedRequestFields, true, a.requestArrayDepth);
                 }
                 if (a.mapOut) {
-                    appendEditRows(sb, a, "response", a.responseFields);
+                    appendEditRows(sb, a, "response", a.responseFields, false, a.responseArrayDepth);
+                    appendEditRows(sb, a, "response", a.deletedResponseFields, true, a.responseArrayDepth);
                 }
             }
             return sb.toString();
         }
 
+        /** 接口在文档里的显示名：HTTP 方法 + Mapping 路径，供 IDE 下拉框直接展示 */
+        static String endpointOf(ApiModel api) {
+            String method = api.httpMethod == null ? "" : api.httpMethod.trim();
+            String path = api.path == null ? "" : api.path.trim();
+            return (method + " " + path).trim();
+        }
+
         static void appendEditRows(StringBuilder sb, ApiModel api, String direction,
-                                   Map<String, FieldModel> fields) {
+                                   Map<String, FieldModel> fields, boolean deleted, int arrayDepth) {
             for (FieldModel f : fields.values()) {
                 sb.append(csv(api.key)).append(',').append(direction).append(',')
                         .append(csv(f.name)).append(',').append(csv(f.type)).append(',')
                         .append(f.required).append(',').append(csv(f.confidence)).append(',')
                         .append(csv(f.description == null ? "" : f.description)).append(',')
-                        .append(csv(api.summary == null ? "" : api.summary)).append('\n');
+                        .append(csv(api.summary == null ? "" : api.summary)).append(',')
+                        .append(deleted).append(',').append(arrayDepth).append(',')
+                        .append(csv(endpointOf(api))).append(',')
+                        .append(api.endpointEdited).append('\n');
             }
         }
 
@@ -2622,6 +4850,14 @@ public final class MapPeek {
             sb.append("| Java 文件 | ").append(r.javaFiles)
                     .append("（解析范围 ").append(r.resolvedFiles)
                     .append("，解析失败 ").append(r.parseFailures).append("） |\n");
+            sb.append("| 解析范围 | ");
+            for (int i = 0; i < r.resolveRoots.size(); i++) {
+                if (i > 0) {
+                    sb.append("<br>");
+                }
+                sb.append(r.resolveRoots.get(i));
+            }
+            sb.append(" |\n");
             sb.append("| Controller | ").append(r.controllers).append("（映射方法 ").append(r.mappingMethods).append("） |\n");
             sb.append("| 可导出字段的接口 | ").append(r.mapApis)
                     .append("（入参 ").append(r.mapInApis)

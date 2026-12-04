@@ -7,10 +7,11 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 
-/** mappeek-edit.csv 的读写，列：apiKey,direction,field,type,required,confidence,description,summary */
+/** mappeek-edit.csv 的读写，列：apiKey,direction,field,type,required,confidence,description,summary,deleted,rootArray,endpoint,endpointEdited */
 final class FieldCsv {
 
-    static final String HEADER = "apiKey,direction,field,type,required,confidence,description,summary";
+    static final String HEADER =
+            "apiKey,direction,field,type,required,confidence,description,summary,deleted,rootArray,endpoint,endpointEdited";
 
     private FieldCsv() {
     }
@@ -33,7 +34,11 @@ final class FieldCsv {
                 }
                 rows.add(new String[]{cols.get(0), cols.get(1), cols.get(2),
                         cols.get(3), cols.get(4), cols.get(5), cols.get(6),
-                        cols.size() > 7 ? cols.get(7) : ""});
+                        cols.size() > 7 ? cols.get(7) : "",
+                        cols.size() > 8 ? cols.get(8) : "false",
+                        cols.size() > 9 ? cols.get(9) : "false",
+                        cols.size() > 10 ? cols.get(10) : "",
+                        cols.size() > 11 ? cols.get(11) : "false"});
             }
         } catch (IOException ignored) {
             return new ArrayList<>();
@@ -48,7 +53,16 @@ final class FieldCsv {
                     .append(quote(r[2])).append(',').append(quote(r[3])).append(',')
                     .append(r[4]).append(',').append(quote(r[5])).append(',')
                     .append(quote(r[6])).append(',')
-                    .append(quote(r.length > 7 ? r[7] : "")).append('\n');
+                    .append(quote(r.length > 7 ? r[7] : "")).append(',')
+                    .append("true".equalsIgnoreCase(r.length > 8 ? r[8] : "") ? "true" : "false")
+                    .append(',')
+                    // 兼容旧版 true/false 与新版数组层数 0/1/2，原样保留
+                    .append(quote(r.length > 9 ? r[9] : ""))
+                    .append(',')
+                    .append(quote(r.length > 10 ? r[10] : ""))
+                    .append(',')
+                    .append("true".equalsIgnoreCase(r.length > 11 ? r[11] : "") ? "true" : "false")
+                    .append('\n');
         }
         Files.write(csv, ("\uFEFF" + sb).getBytes(StandardCharsets.UTF_8));
     }

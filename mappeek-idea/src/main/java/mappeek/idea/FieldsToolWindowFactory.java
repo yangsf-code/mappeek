@@ -1,5 +1,6 @@
 package mappeek.idea;
 
+import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.wm.ToolWindow;
 import com.intellij.openapi.wm.ToolWindowFactory;
@@ -13,7 +14,8 @@ public class FieldsToolWindowFactory implements ToolWindowFactory {
     @Override
     public void createToolWindowContent(@NotNull Project project, @NotNull ToolWindow toolWindow) {
         FieldsPanel panel = new FieldsPanel(project);
-        Content content = ContentFactory.getInstance().createContent(panel, "", false);
+        Content content = ApplicationManager.getApplication()
+                .getService(ContentFactory.class).createContent(panel, "", false);
         toolWindow.getContentManager().addContent(content);
         panel.reloadLatest();
     }

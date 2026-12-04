@@ -6,6 +6,7 @@ import com.intellij.openapi.actionSystem.AnAction;
 import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.actionSystem.CommonDataKeys;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.project.ProjectUtil;
 import com.intellij.openapi.vfs.VirtualFile;
 import org.jetbrains.annotations.NotNull;
 
@@ -58,7 +59,7 @@ public class EditFieldsAction extends AnAction {
     /** 先按选中目标定位；对不上就取最近修改过的一份 */
     private static Path resolveTargetDir(Project project, VirtualFile selected) {
         Path base = Paths.get(project.getBasePath()).resolve(".mappeek");
-        VirtualFile anchor = selected != null ? selected : project.getBaseDir();
+        VirtualFile anchor = selected != null ? selected : ProjectUtil.guessProjectDir(project);
         if (anchor != null) {
             String label = anchor.isDirectory() ? anchor.getName()
                     : anchor.getName().replaceAll("\\.java$", "");
