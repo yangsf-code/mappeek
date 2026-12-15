@@ -1,7 +1,7 @@
 <idea-plugin>
     <id>mappeek.idea</id>
     <name>MapPeek</name>
-    <version>0.1.4</version>
+    <version>0.1.5</version>
     <vendor url="https://github.com/yangsf-code/mappeek" email="yangsf_app@163.com">疯狂de程序员</vendor>
     <description><![CDATA[
         MapPeek detects the Map request and response fields of Java endpoints and turns them into API documentation your frontend can use right away.
@@ -10,7 +10,7 @@
         <ul>
             <li>Understands <code>map.put</code> literals, constant keys and <code>Map.of</code>, including nested Maps and <code>List&lt;Map&gt;</code></li>
             <li>Expands entity / DTO / VO / record parameters and return types, reading <code>@Schema</code>, <code>@ApiModelProperty</code>, JavaDoc and validation annotations, with getter fallback</li>
-            <li>Resolves MyBatis column aliases from both <code>@Select</code> annotations and XML mappers</li>
+            <li>Resolves MyBatis column aliases and <code>#{}</code> request placeholders from <code>@Select</code> and XML mappers</li>
             <li>Reads <code>@Operation</code>, <code>@ApiOperation</code>, <code>@Tag</code> and custom annotations to fill endpoint titles and groups</li>
             <li>Edit field descriptions directly in the tool window with live preview; saving regenerates the docs</li>
             <li>Copy standard JSON Schema or OpenAPI 3.0 in one click and import it into Apifox / YApi / Postman</li>
@@ -24,7 +24,7 @@
         <ul>
             <li>识别 <code>map.put</code> 字面量、常量 key、<code>Map.of</code>，支持嵌套 Map 与 <code>List&lt;Map&gt;</code></li>
             <li>参数或返回值是实体 / DTO / VO / record 时自动展开字段，读取 <code>@Schema</code>、<code>@ApiModelProperty</code>、JavaDoc 与校验注解，字段无注解时回退到 getter</li>
-            <li>解析 MyBatis 列别名，覆盖 <code>@Select</code> 注解与 XML mapper</li>
+            <li>解析 MyBatis 列别名与 <code>#{}</code> 入参占位符，覆盖 <code>@Select</code> 与 XML mapper</li>
             <li>识别 <code>@Operation</code>、<code>@ApiOperation</code>、<code>@Tag</code> 与自定义注解，自动填充接口标题与分组</li>
             <li>工具窗口内直接编辑字段说明，实时预览，保存即重新生成文档</li>
             <li>一键复制标准 JSON Schema 或 OpenAPI 3.0，可直接导入 Apifox / YApi / Postman</li>
@@ -32,19 +32,23 @@
         <p>只读取源码，不编译、不启动容器、不修改业务文件。唯一写入是项目根目录下的 <code>.mappeek</code>。</p>
     ]]></description>
     <change-notes><![CDATA[
-                                                                                                                        <!-- changelog:begin -->
-        MapPeek 0.1.4
+                                                                                                                                                                                                                                                        <!-- changelog:begin -->
+        MapPeek 0.1.5
         <ul>
-            <li>移除弃用与内部 API 调用，适配 IntelliJ IDEA 2026.x，插件验证器结果 Compatible（0 弃用 / 0 内部 API）</li>
-            <li>修复扫描时报「插件安装目录下缺少 lib/mappeek.jar」的问题，改为多路径定位，兼容 zip 分发包与自定义插件目录</li>
-            <li>兼容 Java 20+，改用 URI 解析插件路径，去掉已弃用的 URL 构造器</li>
+            <li>入参识别重做：解析 MyBatis XML 与 @Select 的 #{} 占位符，覆盖 select / insert / update / delete、include 片段、if 条件与 foreach 集合</li>
+            <li>调用链按「实参 → 形参」追踪，Service 参数改名、接口 + 实现、多层传递都不再断链</li>
+            <li>识别服务端补全字段（tenantId、createTime 等）并从入参文档中剔除，避免把内部字段交给前端</li>
+            <li>支持 BeanUtil.copyProperties / toBean 把 Map 转 DTO 的写法，入参按 DTO 字段输出</li>
+            <li>forEach / keySet / entrySet 等动态读取按开放对象输出（additionalProperties），并在报告中提示</li>
         </ul>
         <p><b>English</b></p>
-        MapPeek 0.1.4
+        MapPeek 0.1.5
         <ul>
-            <li>Removed deprecated and internal API usages; compatible with IntelliJ IDEA 2026.x (Plugin Verifier: Compatible, 0 deprecated / 0 internal API)</li>
-            <li>Fixed "lib/mappeek.jar is missing from the plugin directory" on scan by resolving the core jar from multiple locations, including zip distributions and custom plugin directories</li>
-            <li>Compatible with Java 20+: plugin paths are parsed with URI instead of the deprecated URL constructor</li>
+            <li>Reworked request-field inference: parses #{} placeholders in MyBatis XML and @Select SQL, covering select / insert / update / delete, include fragments, if conditions and foreach collections</li>
+            <li>Call chains are traced by argument-to-parameter binding, so renamed Service parameters, interface + implementation pairs and multi-level delegation no longer break inference</li>
+            <li>Server-filled keys such as tenantId and createTime are detected and excluded from the request contract</li>
+            <li>Handles Map-to-DTO conversions via BeanUtil.copyProperties / toBean and documents the DTO fields as the request</li>
+            <li>Dynamic reads such as forEach / keySet / entrySet are emitted as open objects (additionalProperties) with a report note</li>
         </ul>
         <!-- changelog:end -->
     ]]></change-notes>

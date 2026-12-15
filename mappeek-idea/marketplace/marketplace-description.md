@@ -8,7 +8,7 @@
 | 项 | 填写内容 |
 |---|---|
 | 插件名称 | MapPeek |
-| 版本 | 0.1.2 |
+| 版本 | 0.1.5 |
 | 分类 | Developer Tools → Code Tools |
 | 标签 | `map`、`openapi`、`swagger`、`apifox`、`mybatis`、`json schema`、`api documentation` |
 | 许可证 | MIT |
@@ -39,7 +39,9 @@
   <li>字段说明取自 <code>@Schema</code>、<code>@ApiModelProperty</code>、JavaDoc、行尾注释，字段无注解时回退到 getter</li>
   <li>必填识别：<code>@NotNull</code>、<code>@NotBlank</code>、<code>@Schema(required / requiredMode)</code></li>
   <li>支持 <code>@Operation</code>、<code>@ApiOperation</code>、<code>@Tag</code> 与自定义注解作为接口标题与分组</li>
-  <li>解析 MyBatis 列别名，覆盖 <code>@Select</code> 注解与 XML mapper，支持 <code>&lt;resultMap&gt;</code></li>
+  <li>解析 MyBatis 列别名与 <code>#{}</code> 入参占位符，覆盖 <code>@Select</code> 与 XML mapper（含 <code>&lt;include&gt;</code> / <code>&lt;foreach&gt;</code> / 动态 SQL）</li>
+  <li>入参按「实参 → 形参」跟随 Service 调用链，变量改名、接口 + 实现、多层传递都能识别；服务端补全的 <code>tenantId</code> 等字段自动剔除</li>
+  <li>支持 <code>BeanUtil.copyProperties</code> / <code>toBean</code> 的 Map 转 DTO 写法；<code>forEach</code> 等动态读取输出 <code>additionalProperties</code> 开放对象</li>
   <li>入参、出参分页签编辑，类型列可手工修改，<code>Long</code> / <code>BigDecimal</code> / <code>List&lt;String&gt;</code> 会自动归一为 JSON Schema 类型</li>
   <li>复制文档、复制入参、复制出参三个按钮，直接得到可导入 Apifox / YApi / Postman 的内容</li>
   <li>按项目 / 模块 / 目录或包 / 类 / 单个方法五种粒度扫描</li>
@@ -80,7 +82,9 @@
   <li>Field descriptions come from <code>@Schema</code>, <code>@ApiModelProperty</code>, JavaDoc and trailing comments, falling back to annotations on the matching getter</li>
   <li>Required fields from <code>@NotNull</code>, <code>@NotBlank</code> and <code>@Schema(required / requiredMode)</code></li>
   <li>Endpoint titles and groups from <code>@Operation</code>, <code>@ApiOperation</code>, <code>@Tag</code> and custom annotations</li>
-  <li>Resolves MyBatis column aliases from <code>@Select</code> annotations and XML mappers, including <code>&lt;resultMap&gt;</code></li>
+  <li>Resolves MyBatis column aliases and <code>#{}</code> request placeholders from <code>@Select</code> and XML mappers (including <code>&lt;include&gt;</code> / <code>&lt;foreach&gt;</code> and dynamic SQL)</li>
+  <li>Follows Service call chains by argument-to-parameter binding, covering renamed variables, interface + implementation pairs and multi-level delegation; server-filled keys like <code>tenantId</code> are excluded</li>
+  <li>Supports <code>BeanUtil.copyProperties</code> / <code>toBean</code> Map-to-DTO conversions; dynamic reads such as <code>forEach</code> are emitted as <code>additionalProperties</code></li>
   <li>Request and response are edited in separate tabs; the type column is editable and normalizes Java types like <code>Long</code>, <code>BigDecimal</code> and <code>List&lt;String&gt;</code> to JSON Schema types</li>
   <li>Copy the whole document, only the request schema, or only the response schema — ready for Apifox / YApi / Postman</li>
   <li>Scan by project, module, directory or package, class, or a single method</li>
@@ -110,15 +114,19 @@
 
 **中文**
 
+<!-- whatsnew:zh:begin -->
 ```text
-首个版本。支持从 Map、实体 / DTO / VO / record 的接口中提取入参与出参字段，兼容 MyBatis 列别名与 String 转 DTO 写法；工具窗口内分页签编辑说明与类型，一键复制 OpenAPI 或入参 / 出参 JSON Schema。
+入参识别重做：解析 MyBatis XML 与 @Select 的 #{} 占位符，覆盖 insert / update / delete、include 片段、if 条件与 foreach 集合；按「实参 → 形参」跟随 Service 调用链，支持改名、接口 + 实现与多层传递；服务端补全字段自动剔除，Map 转 DTO 按 DTO 字段输出，动态 key 输出 additionalProperties。
 ```
+<!-- whatsnew:zh:end -->
 
 **English**
 
+<!-- whatsnew:en:begin -->
 ```text
-First release. Extracts request and response fields from Map, entity / DTO / VO / record endpoints, with MyBatis aliases and String-to-DTO conversions supported. Edit descriptions and types in tabbed tables, then copy the full OpenAPI document or the request / response JSON Schema in one click.
+Reworked request-field inference: parses #{} placeholders in MyBatis XML and @Select SQL, covering insert / update / delete, include fragments, if conditions and foreach collections. Call chains are traced by argument-to-parameter binding, including renamed variables, interface + implementation pairs and multi-level delegation. Server-filled keys are excluded, Map-to-DTO conversions document the DTO fields, and dynamic keys are emitted as additionalProperties.
 ```
+<!-- whatsnew:en:end -->
 
 ## 6. 截图与说明文字
 
@@ -134,6 +142,6 @@ First release. Extracts request and response fields from Map, entity / DTO / VO 
 2. `pluginLogo.png`
 3. 第 3 / 4 节的 HTML 描述
 4. 第 5 节的 What's new
-5. `dist/mappeek-idea.zip`（SHA-256 `7B2587088B1DA7ACAE32A31054F36A1E4B0233BD9E4AD48199A94A1C090807C1`）
+5. `dist/mappeek-idea.zip`（SHA-256 每次构建都会变化，以上传前实际产物为准，用 `Get-FileHash -Algorithm SHA256` 重算）
 
 > 注意：本目录只用于上架素材，已排除在插件安装包之外。

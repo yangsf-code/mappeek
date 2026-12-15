@@ -30,7 +30,7 @@ Java 项目里 `Map<String, Object>` 类型的接口参数一直是文档工具�
 - 识别 `map.put` 字面量、常量 key、`Map.of`，支持嵌套 Map 与 `List<Map>`
 - 实体 / DTO / VO / `record` 参数自动展开，读取 `@Schema`、`@ApiModelProperty`、JavaDoc 与校验注解，字段无注解时回退到 getter
 - 支持 `Result<T>` 等泛型包装，以及 `parseObject` / `readValue` / `TypeReference` 转成的 DTO
-- 解析 MyBatis 列别名，覆盖 `@Select` 注解、XML mapper 与 `<resultMap>`
+- 解析 MyBatis 列别名与 `#{}` 入参占位符，覆盖 `@Select`、XML mapper、`<resultMap>`、`<include>` 与 `<foreach>`，入参沿 Service 调用链自动串起
 - 工具窗口内编辑字段说明与类型（类型为下拉选项），自动保存并重新生成文档
 - 一键复制标准 JSON Schema 或 OpenAPI 3.0，可直接导入 Apifox / YApi / Postman
 - 按项目 / 模块 / 包 / 类 / 方法五种粒度扫描；只读源码，不编译、不启动容器
@@ -54,7 +54,14 @@ mappeek/
 
 ## 构建
 
-需要 JDK 17+、Maven 与一个 IntelliJ IDEA 安装目录（用于 `javac` 的 classpath）。默认路径可在 `build.bat` 顶部修改，或通过环境变量覆盖：
+发版版本与发版信息只有一个来源：`mappeek-idea/project.properties`。Windows 下执行 `build.bat` 即可完成全部步骤，它内部调用 `mappeek-idea/build.ps1`：
+
+1. 同步元数据：把 `plugin.version`、`author.*`、`release.date`、`changelog.*`、`marketplace.id` 写入 `plugin.xml`、`RELEASE_NOTES.md`、两个 README、Marketplace 素材，以及 `mappeek-core` 的 `pom.xml` 与 `MapPeek.VERSION`
+2. 用 Maven `clean package` 重建 `mappeek-core/target/mappeek.jar`
+3. 对着 IDEA 安装目录编译插件，打包成 `mappeek-idea/dist/mappeek-idea.zip`
+4. 用 `javap` 校验 `mappeek.jar` 内的 `VERSION` 与 `plugin.version` 一致，不一致立即失败
+
+需要 JDK 17+、Maven 与一个 IntelliJ IDEA 安装目录（用于 `javac` 的 classpath）。默认路径在 `build.bat` 顶部修改，或通过环境变量覆盖：
 
 ```powershell
 $env:MAPEEK_JDK  = "D:\Java\jdk-21.0.11"
@@ -63,7 +70,7 @@ $env:MAPEEK_MVN  = "E:\apache-maven-3.9.16\bin\mvn.cmd"
 .\build.bat
 ```
 
-产物：`mappeek-idea/dist/mappeek-idea.zip`。
+也可以直接运行 `.\mappeek-idea\build.ps1`（支持 `-IdeaHome`、`-JdkHome`、`-Mvn`、`-Offline`、`-SkipCoreBuild`）。产物为 `mappeek-idea/dist/mappeek-idea.zip`，构建结束会打印文件大小与 SHA-256，可直接用于发布记录。
 
 ## 更多文档
 

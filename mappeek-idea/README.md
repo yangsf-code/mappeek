@@ -42,10 +42,10 @@ MapPeek 把这三件事串起来：**扫描 → 在 IDE 里确认 → 一键导�
 - 参数或返回值是实体 / DTO / VO 或 `record` 时自动展开字段，支持嵌套对象、集合与 `Result<T>` 这类泛型包装；`String` 参数经 `parseObject` / `readValue` / `toBean`（含 `TypeReference`）转成 DTO 也能识别，源码外包装如 `R<LoginVo>` 会取实参展开
 - 扫描时以项目根作为解析范围，DTO / VO 位于其它模块也能找到（只扫描选中范围内的接口）
 - 字段说明取自 `@Schema`、`@ApiModelProperty`、JavaDoc 与行尾注释，字段没有注解时回退到同名 getter 上的注解；`@NotNull`、`@NotBlank`、`@Schema(required / requiredMode)` 标记必填
-- 解析 MyBatis 的列别名，覆盖 `@Select` 注解与 XML mapper，支持 `<resultMap>`
+- 解析 MyBatis 的列别名与 `#{}` 入参占位符，覆盖 `@Select`、XML mapper、`<resultMap>`、`<include>` 与 `<foreach>`，insert / update / delete 同样生效
 - 自动提取接口标题与分组：`@Operation`、`@ApiOperation`、`@Tag`、类与方法 JavaDoc，可用 `--title-annotations` 识别自定义注解
 - 识别对象类型的 value，展开其字段与 JavaDoc 注释
-- 入参与出参分开推断：出参看方法内构建的 Map，入参看 `get/containsKey` 读取的 key
+- 入参与出参分开推断：出参看方法内构建的 Map；入参来自 `get/containsKey/MapUtils` 读取、SQL 占位符与 `copyProperties/toBean` 转换，按「实参 → 形参」跟随调用链，服务端补全字段自动剔除
 - 工具窗口内直接编辑字段说明，实时预览，保存即重新生成文档
 - 一键复制标准 **JSON Schema**（贴进 Apifox 字段定义）或 **OpenAPI 3.0**（导整份接口文档）
 - 支持按项目 / 模块 / 包 / 类 / 单个方法五种粒度扫描
@@ -155,10 +155,10 @@ SQL `<resultMap>` 的 property。
 
 ## 已知限制
 
-- 动态 key（`put(prefix + i, ...)`）无法静态推断，输出为空对象，不做猜测
+- 动态 key（`put(prefix + i, ...)`、`forEach` 透传）无法枚举具体字段名，输出为 `additionalProperties` 开放对象
 - 实体 / DTO / VO 必须在扫描范围内的源码中，依赖 jar 或其它模块里的类型不会展开
 - 泛型只解析一层实参（如 `Result<OrderVO>`），`T extends` 的复杂约束不做推导
-- 跨模块调用链不追踪，只跟随一层，范围外的方法不会展开
+- 调用链最多跟随 4 层且以解析范围为界，模块外源码不追踪
 - Map 由 `BeanUtil.beanToMap`、`JSON.parseObject`、`convertValue` 等转换生成时，静态分析看不到
 - 类型为尽力推断，推断失败的字段标 `low`，统一降级为 `string`，导入后建议人工确认
 - 中文注释依赖源码本身有注释；数据库列注释无法获取
@@ -166,7 +166,7 @@ SQL `<resultMap>` 的 property。
 ## 常见问题
 
 **扫描后字段是空的？**
-确认接口的 Map 是通过 `put`、`Map.of` 或 MyBatis 别名产生的。若来自第三方转换工具，属于已知限制。
+确认接口的 Map 是通过 `put`、`Map.of`、MyBatis `#{}` 占位符或 `copyProperties` 转 DTO 产生的。若来自第三方转换工具，属于已知限制。
 
 **为什么扫描单个类也能识别到 service 里的字段？**
 解析范围取模块内容根，而不是你选中的那个类，这样才不会丢字段。
@@ -179,17 +179,27 @@ SQL `<resultMap>` 的 property。
 
 ## 开发与构建
 
-前置：`../mappeek-core/target/mappeek.jar` 已存在（在 `mappeek-core` 目录执行 `mvn -DskipTests package`）。
+版本号与发版信息只维护 `project.properties`。仓库根目录的 `build.bat` 是一键入口，内部调用 `build.ps1`；也可以直接运行 `build.ps1`。
+
+`build.ps1` 按固定顺序执行：
+
+1. 同步元数据：`plugin.version`、`author.*`、`release.date`、`changelog.*`、`marketplace.id` → `plugin.xml`、`RELEASE_NOTES.md`、两个 README、Marketplace 素材、`mappeek-core/pom.xml` 与 `MapPeek.VERSION`
+2. Maven `clean package` 重建 `mappeek-core/target/mappeek.jar`（可用 `-Mvn` 指定 mvn 路径，无网环境可加 `-Offline` 复用本地仓库）
+3. 对着 IDEA 自带 jar 编译插件，把 `plugin.xml` 与 class 打成 `mappeek-idea.jar`，连同 `mappeek.jar` 压缩为 `dist/mappeek-idea.zip`
+4. `javap` 校验 jar 内 `VERSION` 与 `plugin.version` 一致，不一致直接失败
 
 ```powershell
-.\build.ps1
+# 仓库根目录的一键入口（推荐）
+.\build.bat
 
-# IDE 或 JDK 路径不同时
-.\build.ps1 -IdeaHome "D:\JetBrains\IntelliJ IDEA 2026.1.3" -JdkHome "D:\Java\jdk-21.0.11"
+# 直接调用构建脚本；IDE / JDK / Maven 路径不同时显式传入
+.\mappeek-idea\build.ps1 -IdeaHome "D:\JetBrains\IntelliJ IDEA 2026.1.3" -JdkHome "D:\Java\jdk-21.0.11" -Mvn "E:\apache-maven-3.9.16\bin\mvn.cmd"
+
+# 已手工构建过 mappeek.jar 时可跳过 Maven（脚本仍会校验版本一致）
+.\mappeek-idea\build.ps1 -SkipCoreBuild
 ```
 
-脚本做三件事：对着 IDEA 自带 jar 编译、把 `plugin.xml` 与 class 打成 `mappeek-idea.jar`、
-连同 `mappeek.jar` 一起压缩成可安装的 zip。
+构建结束会打印 zip 大小与 SHA-256，可直接抄进发布记录。
 
 ### 目录结构
 

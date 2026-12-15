@@ -1,6 +1,12 @@
 ﻿param(
     [string]$IdeaHome = "D:\JetBrains\IntelliJ IDEA 2026.1.3",
-    [string]$JdkHome = "D:\Java\jdk-21.0.11"
+    [string]$JdkHome = "D:\Java\jdk-21.0.11",
+    # Maven 可执行文件路径（build.bat 会传入 MAPEEK_MVN）；留空则依次尝试 MAPEEK_MVN 环境变量与 PATH
+    [string]$Mvn = "",
+    # 无网络环境可加 -Offline，复用本地 Maven 仓库（首次构建仍需先联网拉依赖）
+    [switch]$Offline,
+    # 已手工构建过 mappeek.jar 时可加 -SkipCoreBuild 跳过 mvn，脚本仍会校验版本是否一致
+    [switch]$SkipCoreBuild
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,9 +18,7 @@ if (-not (Test-Path $javac)) { throw "找不到 javac: $javac" }
 if (-not (Test-Path (Join-Path $IdeaHome "lib"))) { throw "找不到 IDEA 安装目录: $IdeaHome" }
 
 $toolJar = Join-Path $root "..\mappeek-core\target\mappeek.jar"
-if (-not (Test-Path $toolJar)) {
-    throw "缺少 mappeek.jar，请先在 mappeek-core 目录执行: mvn -DskipTests package"
-}
+$javap = Join-Path $JdkHome "bin\javap.exe"
 
 $classes = Join-Path $root "build\classes"
 $stage = Join-Path $root "build\plugin"
@@ -22,7 +26,8 @@ Remove-Item -Recurse -Force $classes, $stage, (Join-Path $root "dist") -ErrorAct
 New-Item -ItemType Directory -Force $classes | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $stage "META-INF") | Out-Null
 
-# 统一配置：只改 project.properties，下面会把配置同步到 plugin.xml、RELEASE_NOTES.md 与两个 README
+# 统一配置：只改 project.properties，下面会把配置同步到 plugin.xml、RELEASE_NOTES.md、两个 README、
+# mappeek-core 的 pom.xml 与 VERSION 常量，以及 Marketplace 素材
 $propsPath = Join-Path $root "project.properties"
 if (-not (Test-Path $propsPath)) { throw "缺少 project.properties" }
 $props = @{}
@@ -55,14 +60,26 @@ function Get-ChangelogEntries {
     }
     return $list
 }
-$zhTitle     = $props["changelog.zh.title"]
+# changelog 标题里的版本号始终取 plugin.version：
+# 支持 {version} 占位符；结尾已写死的版本号会被覆盖；完全没有版本号时自动追加
+function Resolve-ChangeTitle {
+    param([string]$Title)
+    if (-not $Title) { return "$pluginName $pluginVersion" }
+    if ($Title.Contains("{version}")) { return $Title.Replace("{version}", $pluginVersion) }
+    if ($Title -match '^(.*?)(\s*)\d+(?:\.\d+)+\s*$') {
+        return ($Matches[1] + $Matches[2] + $pluginVersion).Trim()
+    }
+    return "$Title $pluginVersion"
+}
+$zhTitle     = Resolve-ChangeTitle $props["changelog.zh.title"]
 $zhEntries   = Get-ChangelogEntries "changelog.zh"
-$enTitle     = $props["changelog.en.title"]
+$enTitle     = Resolve-ChangeTitle $props["changelog.en.title"]
 $enEntries   = Get-ChangelogEntries "changelog.en"
 $releaseDate = $props["release.date"]
-
-& $javac -encoding UTF-8 --release $javaRelease -cp "$IdeaHome\lib\*;$IdeaHome\plugins\java\lib\*" -d $classes (Get-ChildItem (Join-Path $root "src\main\java") -Recurse -Filter *.java | ForEach-Object { $_.FullName })
-if ($LASTEXITCODE -ne 0) { throw "编译失败" }
+# release.date=auto 或留空时取打包当天日期；写死日期则以配置为准
+if (-not $releaseDate -or $releaseDate -eq "auto") {
+    $releaseDate = Get-Date -Format "yyyy-MM-dd"
+}
 
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $singleline = [System.Text.RegularExpressions.RegexOptions]::Singleline
@@ -90,6 +107,32 @@ $fieldsPanelPath = Join-Path $root "src\main\java\mappeek\idea\FieldsPanel.java"
 $fieldsPanelText = [System.IO.File]::ReadAllText($fieldsPanelPath, [System.Text.Encoding]::UTF8)
 $fieldsPanelText = [regex]::Replace($fieldsPanelText, 'PLUGIN_VERSION = ".*?"', "PLUGIN_VERSION = `"$pluginVersion`"")
 [System.IO.File]::WriteAllText($fieldsPanelPath, $fieldsPanelText, $utf8)
+
+# mappeek-core：pom.xml 的 mappeek 版本与 CLI 的 VERSION 常量，避免与插件版本漂移
+$coreRoot = Join-Path $root "..\mappeek-core"
+$corePomPath = Join-Path $coreRoot "pom.xml"
+$corePomText = [System.IO.File]::ReadAllText($corePomPath, [System.Text.Encoding]::UTF8)
+$corePomText = [regex]::Replace($corePomText, "(<artifactId>mappeek</artifactId>\s*<version>)[^<]*(</version>)", [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Groups[1].Value + $pluginVersion + $m.Groups[2].Value })
+[System.IO.File]::WriteAllText($corePomPath, $corePomText, $utf8)
+
+$toolSrcPath = Join-Path $coreRoot "src\main\java\mappeek\MapPeek.java"
+$toolSrcText = [System.IO.File]::ReadAllText($toolSrcPath, [System.Text.Encoding]::UTF8)
+$toolSrcText = [regex]::Replace($toolSrcText, 'static final String VERSION = ".*?"', [System.Text.RegularExpressions.MatchEvaluator]{ param($m) 'static final String VERSION = "' + $pluginVersion + '"' })
+[System.IO.File]::WriteAllText($toolSrcPath, $toolSrcText, $utf8)
+
+# Marketplace 素材：版本行与 What's new 段（单段文字来自 marketplace.whatsnew.*）
+$marketplacePath = Join-Path $root "marketplace\marketplace-description.md"
+$marketplaceText = [System.IO.File]::ReadAllText($marketplacePath, [System.Text.Encoding]::UTF8)
+$marketplaceText = [regex]::Replace($marketplaceText, "(\|\s*版本\s*\|\s*)[^|]*(\|)", [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Groups[1].Value + $pluginVersion + " " + $m.Groups[2].Value })
+$whatsZh = $props["marketplace.whatsnew.zh"]
+$whatsEn = $props["marketplace.whatsnew.en"]
+if ($whatsZh) {
+    $marketplaceText = [regex]::Replace($marketplaceText, '(?s)(<!-- whatsnew:zh:begin -->\s*```text\r?\n).*?(\r?\n```\s*<!-- whatsnew:zh:end -->)', [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Groups[1].Value + $whatsZh + $m.Groups[2].Value })
+}
+if ($whatsEn) {
+    $marketplaceText = [regex]::Replace($marketplaceText, '(?s)(<!-- whatsnew:en:begin -->\s*```text\r?\n).*?(\r?\n```\s*<!-- whatsnew:en:end -->)', [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Groups[1].Value + $whatsEn + $m.Groups[2].Value })
+}
+[System.IO.File]::WriteAllText($marketplacePath, $marketplaceText, $utf8)
 
 # RELEASE_NOTES.md：用 HTML 注释标记版本号，页面上不显示注释
 $notesPath = Join-Path $root "RELEASE_NOTES.md"
@@ -126,10 +169,55 @@ foreach ($readme in $readmes) {
     if ($md -notmatch "<!-- author:begin -->") { throw "README 缺少 author:begin 标记: $($readme.Path)" }
     $block = "<!-- author:begin -->`r`n$($readme.Line)`r`n<!-- author:end -->"
     $md = [regex]::Replace($md, "<!-- author:begin -->.*?<!-- author:end -->", $block, $singleline)
-    if ($marketplaceId) { $md = $md.Replace("PLUGIN_ID", $marketplaceId) }
+    if ($marketplaceId) {
+        $md = $md.Replace("PLUGIN_ID", $marketplaceId)
+        # 已有数字 ID 时也按配置重写，保证 marketplace.id 始终是唯一来源
+        $md = [regex]::Replace($md, '(img\.shields\.io/jetbrains/plugin/[vd]/)\d+', [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Groups[1].Value + $marketplaceId })
+        $md = [regex]::Replace($md, '(plugins\.jetbrains\.com/plugin/)\d+(?=-mappeek)', [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Groups[1].Value + $marketplaceId })
+    }
     [System.IO.File]::WriteAllText($readme.Path, $md, $utf8)
 }
 if (-not $marketplaceId) { Write-Host "提示：marketplace.id 未配置，README 徽章保留 PLUGIN_ID 占位符" }
+
+# ---- 构建顺序：元数据同步完成后，先重建 core jar，再编译插件，最后校验版本一致 ----
+# 这样改完 project.properties 只需执行一次 build.ps1，产物里不会残留上一版版本号
+if (-not $SkipCoreBuild) {
+    $mvnExe = $Mvn
+    if (-not $mvnExe) { $mvnExe = $env:MAPEEK_MVN }
+    if (-not $mvnExe) {
+        $cmd = Get-Command mvn -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmd) { $mvnExe = $cmd.Source }
+    }
+    if (-not $mvnExe) {
+        throw "找不到 mvn：请用 -Mvn 指定 mvn 路径、设置 MAPEEK_MVN 环境变量，或先手工构建 mappeek-core 后加 -SkipCoreBuild"
+    }
+    $oldJavaHome = $env:JAVA_HOME
+    $oldPath = $env:PATH
+    try {
+        $env:JAVA_HOME = $JdkHome
+        $env:PATH = (Join-Path $JdkHome "bin") + ";" + $env:PATH
+        Write-Host "构建 mappeek-core（$pluginVersion）..."
+        $mvnArgs = @("-B", "-q", "-f", (Join-Path $coreRoot "pom.xml"), "clean", "package", "-DskipTests")
+        if ($Offline) { $mvnArgs = @("-o") + $mvnArgs }
+        & $mvnExe @mvnArgs
+        if ($LASTEXITCODE -ne 0) { throw "mappeek-core 构建失败（退出码 $LASTEXITCODE）" }
+    } finally {
+        $env:JAVA_HOME = $oldJavaHome
+        $env:PATH = $oldPath
+    }
+}
+if (-not (Test-Path $toolJar)) { throw "缺少 mappeek.jar：请执行 mvn -f mappeek-core\pom.xml package" }
+
+# 编译插件源码：必须放在 FieldsPanel / plugin.xml 同步之后，否则内嵌版本号会落后一轮
+& $javac -encoding UTF-8 --release $javaRelease -cp "$IdeaHome\lib\*;$IdeaHome\plugins\java\lib\*" -d $classes (Get-ChildItem (Join-Path $root "src\main\java") -Recurse -Filter *.java | ForEach-Object { $_.FullName })
+if ($LASTEXITCODE -ne 0) { throw "编译失败" }
+
+# 版本校验：jar 内 CLI 版本必须等于本次发版版本，防止漏跑 mvn 时把旧 jar 打进插件
+$versionMatch = [regex]::Match((& $javap -p -constants -cp $toolJar mappeek.MapPeek 2>&1 | Out-String), 'VERSION = "([^"]+)"')
+if (-not $versionMatch.Success) { throw "无法读取 mappeek.jar 内的 VERSION 常量，请检查 jar 是否完整" }
+if ($versionMatch.Groups[1].Value -ne $pluginVersion) {
+    throw "mappeek.jar 内 VERSION=$($versionMatch.Groups[1].Value)，与 plugin.version=$pluginVersion 不一致；请去掉 -SkipCoreBuild 重新构建"
+}
 
 Copy-Item -Recurse (Join-Path $classes "*") $stage
 Copy-Item (Join-Path $root "src\main\resources\META-INF\*") (Join-Path $stage "META-INF") -Recurse
@@ -144,4 +232,7 @@ Copy-Item $toolJar $libDir
 $zip = Join-Path $root "dist\mappeek-idea.zip"
 Remove-Item $zip -Force -ErrorAction SilentlyContinue
 & $jarTool cMf $zip -C (Join-Path $root "dist") mappeek-idea
-Write-Host "构建完成: dist\mappeek-idea.zip"
+$zipSize = (Get-Item $zip).Length
+$zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash
+Write-Host ("构建完成: dist\mappeek-idea.zip（{0:N0} 字节）" -f $zipSize)
+Write-Host "SHA-256: $zipHash"

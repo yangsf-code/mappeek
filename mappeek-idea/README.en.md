@@ -42,10 +42,10 @@ MapPeek connects these three steps: **scan → confirm in the IDE → export in 
 - Expands entity / DTO / VO and `record` parameters and return types, including nested objects, collections and generic wrappers such as `Result<T>`; also handles `String` parameters converted via `parseObject` / `readValue` / `toBean` (including `TypeReference`) and unwraps external wrappers like `R<LoginVo>`
 - Scans with the project root as the resolution scope, so DTOs / VOs in other modules are found while only endpoints in the selected scope are scanned
 - Field descriptions come from `@Schema`, `@ApiModelProperty`, JavaDoc and trailing comments, falling back to annotations on the matching getter; `@NotNull`, `@NotBlank` and `@Schema(required / requiredMode)` mark fields as required
-- Resolves MyBatis column aliases from `@Select` annotations and XML mappers, including `<resultMap>`
+- Resolves MyBatis column aliases and `#{}` request placeholders from `@Select` annotations and XML mappers, including `<resultMap>`, `<include>` and `<foreach>`; insert / update / delete statements are covered too
 - Extracts endpoint titles and groups from `@Operation`, `@ApiOperation`, `@Tag` and class/method JavaDoc; custom annotations can be configured with `--title-annotations`
 - Understands object-typed values and expands their fields together with JavaDoc comments
-- Infers request and response parameters separately: response from Maps built inside the method, request from keys read via `get/containsKey`
+- Infers request and response parameters separately: response from Maps built inside the method; request from `get` / `containsKey` / `MapUtils` reads, SQL placeholders and `copyProperties` / `toBean` conversions, following call chains by argument-to-parameter binding with server-filled keys excluded
 - Edit field descriptions in the tool window with live preview; saving regenerates the documentation
 - Copy standard **JSON Schema** (paste into Apifox field definitions) or **OpenAPI 3.0** (export a whole API doc) in one click
 - Scan by project / module / package / class / single method
@@ -156,10 +156,10 @@ of the constant field, and the `property` of an SQL `<resultMap>`.
 
 ## Known limitations
 
-- Dynamic keys (`put(prefix + i, ...)`) cannot be inferred statically; the output is an empty object with no guessing
+- Dynamic keys (`put(prefix + i, ...)`, `forEach` passthrough) cannot be enumerated; they are emitted as `additionalProperties`
 - Entity / DTO / VO classes must live in the scanned source tree; types from dependency jars or other modules are not expanded
 - Only one level of generic arguments is resolved (e.g. `Result<OrderVO>`); complex `T extends` bounds are not inferred
-- Cross-module call chains are not followed; only one level is followed and methods outside the scope are not expanded
+- Call chains are followed up to 4 levels and stay inside the resolution scope; sources outside the modules are not traced
 - Maps produced by `BeanUtil.beanToMap`, `JSON.parseObject`, `convertValue` and similar converters are invisible to static analysis
 - Types are best-effort: fields that cannot be inferred are marked `low` and downgraded to `string`; review them after import
 - Chinese comments depend on comments existing in the source; database column comments cannot be retrieved
@@ -167,7 +167,7 @@ of the constant field, and the `property` of an SQL `<resultMap>`.
 ## FAQ
 
 **The fields are empty after scanning?**
-Make sure the endpoint's Map is produced by `put`, `Map.of` or MyBatis aliases. Values coming from third-party converters fall under the known limitations.
+Make sure the endpoint's Map is produced by `put`, `Map.of`, MyBatis `#{}` placeholders or a `copyProperties` Map-to-DTO conversion. Values coming from third-party converters fall under the known limitations.
 
 **Why can fields in a service be found even when scanning a single class?**
 The resolution scope is the module content root, not the class you selected, so no fields are lost.
@@ -180,17 +180,30 @@ No. The only write is `.mappeek` in the project root.
 
 ## Development and build
 
-Prerequisite: `../mappeek-core/target/mappeek.jar` must exist (run `mvn -DskipTests package` in `mappeek-core`).
+Version and release metadata live in `project.properties` only. The `build.bat` in the repository root is the
+one-click entry point and calls `build.ps1`; you can also run `build.ps1` directly.
+
+`build.ps1` runs in a fixed order:
+
+1. Sync metadata: `plugin.version`, `author.*`, `release.date`, `changelog.*` and `marketplace.id` into
+   `plugin.xml`, `RELEASE_NOTES.md`, both READMEs, the Marketplace copy, `mappeek-core/pom.xml` and `MapPeek.VERSION`
+2. Rebuild `mappeek-core/target/mappeek.jar` with Maven `clean package` (pass `-Mvn` for a specific mvn, `-Offline` to reuse the local repository)
+3. Compile the plugin against the jars bundled with IDEA, package `plugin.xml` plus classes into
+   `mappeek-idea.jar`, and zip it together with `mappeek.jar` into `dist/mappeek-idea.zip`
+4. Verify with `javap` that the `VERSION` inside the jar equals `plugin.version`; fail otherwise
 
 ```powershell
-.\build.ps1
+# One-click entry point in the repository root (recommended)
+.\build.bat
 
-# When the IDE or JDK path differs
-.\build.ps1 -IdeaHome "D:\JetBrains\IntelliJ IDEA 2026.1.3" -JdkHome "D:\Java\jdk-21.0.11"
+# Run the build script directly when IDE / JDK / Maven paths differ
+.\mappeek-idea\build.ps1 -IdeaHome "D:\JetBrains\IntelliJ IDEA 2026.1.3" -JdkHome "D:\Java\jdk-21.0.11" -Mvn "E:\apache-maven-3.9.16\bin\mvn.cmd"
+
+# Skip Maven when mappeek.jar was built manually (version consistency is still checked)
+.\mappeek-idea\build.ps1 -SkipCoreBuild
 ```
 
-The script does three things: compile against the jars bundled with IDEA, package `plugin.xml` and the classes into
-`mappeek-idea.jar`, and zip it together with `mappeek.jar` into an installable zip.
+The build prints the zip size and SHA-256 so they can be copied straight into the release record.
 
 ### Directory layout
 

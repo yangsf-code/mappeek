@@ -390,7 +390,7 @@ final class FieldsPanel extends JPanel {
     }
 
     /** 插件版本，构建时由 build.ps1 同步自 project.properties 的 plugin.version */
-    private static final String PLUGIN_VERSION = "0.1.4";
+    private static final String PLUGIN_VERSION = "0.1.5";
 
     /** 界面上显示插件版本，便于确认运行的是哪一次构建 */
     private static String buildVersion() {

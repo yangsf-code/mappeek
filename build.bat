@@ -1,5 +1,11 @@
 @echo off
-rem MapPeek one-click package: build core jar + compile plugin + make installable zip
+rem MapPeek one-click package.
+rem Flow: mappeek-idea\project.properties is the single source of truth.
+rem   1) build.ps1 syncs version + release metadata into plugin.xml, RELEASE_NOTES.md,
+rem      READMEs, marketplace description, mappeek-core pom.xml and MapPeek.VERSION
+rem   2) mvn clean package rebuilds mappeek-core\target\mappeek.jar
+rem   3) javac compiles the plugin against the IDEA install, then packs dist\mappeek-idea.zip
+rem   4) javap verifies the VERSION constant inside mappeek.jar equals plugin.version
 setlocal EnableExtensions
 
 rem ===== Machine-specific paths. Override with env vars if needed. =====
@@ -33,23 +39,13 @@ if not exist "%MAPEEK_MVN%" (
 set "JAVA_HOME=%MAPEEK_JDK%"
 set "PATH=%JAVA_HOME%\bin;%PATH%"
 
-echo [1/2] Building core jar ...
-pushd "%ROOT%\mappeek-core"
-call "%MAPEEK_MVN%" -B -q clean package -DskipTests
-if errorlevel 1 (
-    popd
-    echo [FAILED] core build failed
-    exit /b 1
-)
-popd
-
-if not exist "%ROOT%\mappeek-core\target\mappeek.jar" (
-    echo [FAILED] mappeek.jar not generated
+if not exist "%ROOT%\mappeek-idea\build.ps1" (
+    echo [ERROR] build.ps1 not found: %ROOT%\mappeek-idea\build.ps1
     exit /b 1
 )
 
-echo [2/2] Compiling plugin and packing zip ...
-powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\mappeek-idea\build.ps1" -IdeaHome "%MAPEEK_IDEA%" -JdkHome "%MAPEEK_JDK%"
+echo [1/1] Sync metadata, build core jar, compile plugin, pack zip ...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\mappeek-idea\build.ps1" -IdeaHome "%MAPEEK_IDEA%" -JdkHome "%MAPEEK_JDK%" -Mvn "%MAPEEK_MVN%"
 if errorlevel 1 (
     echo [FAILED] plugin packaging failed
     exit /b 1
