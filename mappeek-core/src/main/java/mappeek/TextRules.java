@@ -47,15 +47,19 @@ public final class TextRules {
         return normalized == null ? fallback : normalized;
     }
 
-    /** CSV 单元格转义：含逗号、引号、换行时加引号并双写引号 */
+    /**
+     * CSV 单元格转义：逗号/引号按 CSV 规则加引号并双写引号；
+     * 换行统一折叠成空格——所有读取方都按物理行解析，保留换行会让一条记录断成两行、说明丢失。
+     */
     public static String csvQuote(String s) {
         if (s == null) {
             return "";
         }
-        if (s.contains(",") || s.contains("\"") || s.contains("\n")) {
-            return "\"" + s.replace("\"", "\"\"") + "\"";
+        String text = s.replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ');
+        if (text.contains(",") || text.contains("\"")) {
+            return "\"" + text.replace("\"", "\"\"") + "\"";
         }
-        return s;
+        return text;
     }
 
     /** 按 CSV 规则拆分一行，支持双引号包裹与 "" 转义 */

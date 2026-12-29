@@ -85,7 +85,7 @@ import java.util.Map;
 @RequestMapping("/order")
 public class OrderController {
 
-    @Operation(summary = "order detail")
+    @Operation(summary = "order detail", description = "line1\nline2")
     @PostMapping("/detail")
     public Map<String, Object> detail(Map<String, Object> params) {
         String orderId = (String) params.get("orderId");
@@ -114,7 +114,7 @@ public class Annotations {
     @interface RestController {}
     @interface RequestMapping { String value() default ""; }
     @interface PostMapping { String value() default ""; }
-    @interface Operation { String summary() default ""; }
+    @interface Operation { String summary() default ""; String description() default ""; }
 }
 '@
 [System.IO.File]::WriteAllText((Join-Path $src 'demo\OrderController.java'), $controller, (New-Object System.Text.UTF8Encoding($false)))
@@ -142,6 +142,10 @@ Check ($modelText -match '"schemaVersion"') 'snapshot has schemaVersion'
 Check ($modelText -match '"toolVersion"') 'snapshot has toolVersion'
 $csvText = Get-Content $csv -Raw -Encoding UTF8
 Check ($csvText -match 'orderId') 'scan detects params.get fields'
+# A description containing newlines must be folded into one CSV record,
+# otherwise the line-based reader splits the row and the text is lost.
+Check (-not ($csvText -match '(?m)^line2')) 'csv folds multiline description into one row'
+Check (($csvText -split "`n" | Where-Object { $_ -match '^demo\.OrderController#detail,response,user,' }).Count -eq 1) 'csv keeps one row per field'
 
 # ---------- 3. edited CSV: manual field + custom order + deleted field ----------
 $edited = @'
@@ -201,6 +205,12 @@ Check ($csvExtra -match 'request,pageNum,[^\r\n]*keep-me') 'extra column value s
 $r = Invoke-Core @('--src', $src, '--out', (Join-Path $Work 'out-json'), '--json')
 Check ($r.Code -eq 0) 'json mode exit code is 0' "actual=$($r.Code) $($r.Text)"
 Check ($r.Text.Trim() -match '^\{\s*"ok"\s*:\s*true') 'json mode prints machine-readable result' $r.Text.Trim()
+Check ($r.Text -match '"parseFailures"') 'json mode reports parseFailures' $r.Text.Trim()
+
+# ---------- 5.1 --only without a match must fail loudly ----------
+$r = Invoke-Core @('--src', $src, '--out', (Join-Path $Work 'out-only'), '--only', 'NoSuchController#none')
+Check ($r.Code -eq 2) '--only miss returns exit code 2' "actual=$($r.Code)"
+Check ($r.Text -match '--only') '--only miss message mentions the option' $r.Text.Trim()
 
 # ---------- 6. invalid source exit code ----------
 $r = Invoke-Core @('--src', (Join-Path $Work 'missing'), '--out', (Join-Path $Work 'out2'))

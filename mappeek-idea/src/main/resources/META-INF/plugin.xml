@@ -32,7 +32,7 @@
         <p>只读取源码，不编译、不启动容器、不修改业务文件。唯一写入是项目根目录下的 <code>.mappeek</code>。</p>
     ]]></description>
     <change-notes><![CDATA[
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        <!-- changelog:begin -->
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                <!-- changelog:begin -->
         MapPeek 0.1.6
         <ul>
             <li>入参识别重做：解析 MyBatis XML 与 @Select 的 #{} 占位符，覆盖 select / insert / update / delete、include 片段、if 条件与 foreach 集合</li>
