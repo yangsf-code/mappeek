@@ -1,7 +1,7 @@
 <idea-plugin>
     <id>mappeek.idea</id>
     <name>MapPeek</name>
-    <version>0.1.5</version>
+    <version>0.1.6</version>
     <vendor url="https://github.com/yangsf-code/mappeek" email="yangsf_app@163.com">疯狂de程序员</vendor>
     <description><![CDATA[
         MapPeek detects the Map request and response fields of Java endpoints and turns them into API documentation your frontend can use right away.
@@ -32,8 +32,8 @@
         <p>只读取源码，不编译、不启动容器、不修改业务文件。唯一写入是项目根目录下的 <code>.mappeek</code>。</p>
     ]]></description>
     <change-notes><![CDATA[
-                                                                                                                                                                                                                                                        <!-- changelog:begin -->
-        MapPeek 0.1.5
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        <!-- changelog:begin -->
+        MapPeek 0.1.6
         <ul>
             <li>入参识别重做：解析 MyBatis XML 与 @Select 的 #{} 占位符，覆盖 select / insert / update / delete、include 片段、if 条件与 foreach 集合</li>
             <li>调用链按「实参 → 形参」追踪，Service 参数改名、接口 + 实现、多层传递都不再断链</li>
@@ -42,7 +42,7 @@
             <li>forEach / keySet / entrySet 等动态读取按开放对象输出（additionalProperties），并在报告中提示</li>
         </ul>
         <p><b>English</b></p>
-        MapPeek 0.1.5
+        MapPeek 0.1.6
         <ul>
             <li>Reworked request-field inference: parses #{} placeholders in MyBatis XML and @Select SQL, covering select / insert / update / delete, include fragments, if conditions and foreach collections</li>
             <li>Call chains are traced by argument-to-parameter binding, so renamed Service parameters, interface + implementation pairs and multi-level delegation no longer break inference</li>

@@ -141,26 +141,80 @@ public class ScanAction extends AnAction {
     record RunResult(int code, String output, Path outDir) {
     }
 
+    /** 核心进程失败时把输出落盘到 .mappeek/<target>/last-error.log，并在结果里附带路径，便于用户反馈问题 */
+    private static RunResult failedLog(Path outDir, RunResult result) {
+        if (result.code() == 0) {
+            return result;
+        }
+        Path log = outDir.resolve("last-error.log");
+        String head = "time=" + java.time.LocalDateTime.now().withNano(0)
+                + System.lineSeparator() + "exitCode=" + result.code() + System.lineSeparator();
+        try {
+            Files.createDirectories(outDir);
+            Files.writeString(log, head + System.lineSeparator() + result.output(),
+                    StandardCharsets.UTF_8);
+            return new RunResult(result.code(), result.output()
+                    + System.lineSeparator() + I18n.t("Error log: ", "错误日志：") + log, outDir);
+        } catch (IOException ex) {
+            return result;
+        }
+    }
+
     static RunResult runScan(Project project, Target target, String level)
             throws IOException, InterruptedException {
         Path outDir = Paths.get(project.getBasePath() == null ? target.root() : project.getBasePath())
                 .resolve(".mappeek").resolve(sanitize(target.label()));
-        RunResult result = runRaw(project, target.path(), target.root(), target.only(), level, outDir);
-        if (result.code() == 0) {
-            String text = "src=" + target.path().replace('\\', '/') + "\n"
-                    + "resolve=" + target.root().replace('\\', '/') + "\n"
-                    + "only=" + (target.only() == null ? "" : target.only()) + "\n"
-                    + "level=" + level + "\n";
-            Files.writeString(outDir.resolve("mappeek-target.properties"), text, StandardCharsets.UTF_8);
-        }
-        return result;
+        // 扫描参数由核心自己写回 mappeek-target.properties，插件不再维护私有副本
+        return runRaw(project, target.path(), target.root(), target.only(), level, outDir);
     }
 
     /** 按显式参数执行一次扫描，供工具窗口重新生成时复用 */
     static RunResult runRaw(Project project, String src, String resolve, String only,
                             String level, Path outDir) throws IOException, InterruptedException {
         return runRaw(project, src, resolve, only, level, outDir,
-                outDir.resolve("mappeek-edit.csv"));
+                outDir.resolve("mappeek-edit.csv"), false);
+    }
+
+    /** 指定 overrides 文件的扫描：重新获取参数时用一份去掉删除标记的副本，让扫描结果复活被删字段 */
+    static RunResult runRaw(Project project, String src, String resolve, String only,
+                            String level, Path outDir, Path overrides)
+            throws IOException, InterruptedException {
+        return runRaw(project, src, resolve, only, level, outDir, overrides, false);
+    }
+
+    /**
+     * 「保存」专用：只按上次扫描的结构快照 + 最新 mappeek-edit.csv 重生成文档，不解析源码。
+     * 源码有改动时不走这里，由「重新扫描」负责。
+     */
+    static RunResult runDocs(Project project, String src, Path outDir)
+            throws IOException, InterruptedException {
+        Path jar = locateJar();
+        if (jar == null) {
+            throw new IOException(I18n.t("lib/mappeek.jar is missing from the plugin directory; "
+                    + "please reinstall the plugin",
+                    "插件安装目录下缺少 lib/mappeek.jar，请重新安装插件"));
+        }
+        String javaExe = javaExecutable();
+        if (javaExe == null) {
+            throw new IOException(I18n.t("Cannot locate the JBR java executable",
+                    "无法定位 JBR 的 java 可执行文件"));
+        }
+        List<String> cmd = new ArrayList<>();
+        cmd.add(javaExe);
+        cmd.add("-Dfile.encoding=UTF-8");
+        cmd.add("-jar");
+        cmd.add(jar.toString());
+        cmd.add("--docs");
+        cmd.add("--out");
+        cmd.add(outDir.toString());
+        cmd.add("--format");
+        cmd.add(src != null && src.endsWith(".java") ? "openapi,md,dto" : "openapi,md");
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectErrorStream(true);
+        Process process = pb.start();
+        String output = readAll(process);
+        int code = process.waitFor();
+        return failedLog(outDir, new RunResult(code, output, outDir));
     }
 
     /**
@@ -203,9 +257,12 @@ public class ScanAction extends AnAction {
         roots.add(path);
     }
 
-    /** 指定 overrides 文件的扫描：重新获取参数时用一份去掉删除标记的副本，让扫描结果复活被删字段 */
+    /**
+     * prune=true 用于「重新扫描」：以源码结果为准，上一轮遗留、源码里已不存在的字段直接丢弃，
+     * 避免误归属的历史行被当成人工新增字段补回来。
+     */
     static RunResult runRaw(Project project, String src, String resolve, String only,
-                            String level, Path outDir, Path overrides)
+                            String level, Path outDir, Path overrides, boolean prune)
             throws IOException, InterruptedException {
         Path jar = locateJar();
         if (jar == null) {
@@ -245,13 +302,16 @@ public class ScanAction extends AnAction {
         if (overridesFile != null && Files.isRegularFile(overridesFile)) {
             cmd.add("--overrides");
             cmd.add(overridesFile.toString());
+            if (prune) {
+                cmd.add("--prune");
+            }
         }
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
         Process process = pb.start();
         String output = readAll(process);
         int code = process.waitFor();
-        return new RunResult(code, output, outDir);
+        return failedLog(outDir, new RunResult(code, output, outDir));
     }
 
     record Target(String path, String root, String only, String label) {

@@ -1,5 +1,6 @@
 package mappeek;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -26,35 +27,110 @@ final class Exporters {
     private static final ObjectMapper MAPPER = new ObjectMapper()
             .enable(SerializationFeature.INDENT_OUTPUT);
 
+    /** 上次扫描的结构快照：--docs 模式据此重生成文档，不再解析源码 */
+    static final String MODEL_FILE = "mappeek-model.json";
+
+    /** 快照格式版本：字段语义变化时递增，旧版插件读到更高的版本会提示升级 */
+    static final int SCHEMA_VERSION = 1;
+
     private Exporters() {
     }
 
-    static void write(Path outDir, MapPeek.Report report, Set<String> formats) throws IOException {
+    static void write(Path outDir, Report report, Set<String> formats) throws IOException {
         if (formats.contains("json")) {
-            Files.writeString(outDir.resolve("mappeek-api.json"),
-                    MAPPER.writeValueAsString(apiJson(report)), StandardCharsets.UTF_8);
+            MapPeek.writeAtomic(outDir.resolve("mappeek-api.json"),
+                    MAPPER.writeValueAsString(apiJson(report)));
         }
         if (formats.contains("openapi")) {
-            Files.writeString(outDir.resolve("mappeek-openapi.json"),
-                    MAPPER.writeValueAsString(openApi(report)), StandardCharsets.UTF_8);
+            MapPeek.writeAtomic(outDir.resolve("mappeek-openapi.json"),
+                    MAPPER.writeValueAsString(openApi(report)));
         }
         if (formats.contains("md")) {
-            Files.writeString(outDir.resolve("mappeek-api.md"), markdown(report), StandardCharsets.UTF_8);
+            MapPeek.writeAtomic(outDir.resolve("mappeek-api.md"), markdown(report));
         }
         if (formats.contains("dto")) {
             writeDtos(outDir, report);
         }
     }
 
+    /** 扫描结束时保存结构快照，供「保存」在不再解析源码的前提下重生成文档 */
+    static void writeModel(Path outDir, Report report) throws IOException {
+        MapPeek.writeAtomic(outDir.resolve(MODEL_FILE), MAPPER.writeValueAsString(apiJson(report)));
+    }
+
+    /** --docs：读结构快照还原扫描结果，字段与说明随后由 mappeek-edit.csv 覆盖 */
+    static Report readModel(Path outDir) throws IOException {
+        Path file = outDir.resolve(MODEL_FILE);
+        if (!Files.isRegularFile(file)) {
+            throw new IOException("missing " + MODEL_FILE + ", run a scan first");
+        }
+        JsonNode root = MAPPER.readTree(Files.readString(file, StandardCharsets.UTF_8));
+        int schema = root.path("schemaVersion").asInt(SCHEMA_VERSION);
+        if (schema > SCHEMA_VERSION) {
+            // 快照比当前核心新：仍然尽力按已知字段读取，同时提示升级，避免静默输出错结构
+            System.out.println("警告: 结构快照版本 " + schema + " 高于当前工具支持的 "
+                    + SCHEMA_VERSION + "，请升级 MapPeek 后再保存");
+        }
+        Report report = new Report();
+        for (JsonNode node : root.path("apis")) {
+            ApiModel api = new ApiModel();
+            api.key = text(node, "key");
+            api.tag = text(node, "tag");
+            api.summary = text(node, "summary");
+            api.tagDescription = text(node, "tagDescription");
+            api.description = text(node, "description");
+            api.httpMethod = text(node, "method");
+            api.path = text(node, "path");
+            api.file = MODEL_FILE;
+            api.role = "map";
+            JsonNode request = node.get("request");
+            if (request != null) {
+                api.mapIn = true;
+                fillFields(request, api.requestFields);
+                api.requestArrayDepth = request.path("rootArrayDepth").asInt(0);
+            }
+            JsonNode response = node.get("response");
+            if (response != null) {
+                api.mapOut = true;
+                fillFields(response, api.responseFields);
+                api.responseArrayDepth = response.path("rootArrayDepth").asInt(0);
+            }
+            report.apis.add(api);
+        }
+        return report;
+    }
+
+    private static void fillFields(JsonNode node, Map<String, FieldModel> out) {
+        for (JsonNode item : node.path("fields")) {
+            FieldModel field = new FieldModel();
+            field.name = text(item, "name");
+            field.type = text(item, "type");
+            field.format = text(item, "format");
+            field.required = item.path("required").asBoolean(false);
+            field.description = text(item, "description");
+            field.confidence = text(item, "confidence");
+            field.origin = text(item, "origin");
+            field.file = MODEL_FILE;
+            out.put(field.name, field);
+        }
+    }
+
+    private static String text(JsonNode node, String field) {
+        JsonNode value = node.get(field);
+        return value == null || value.isNull() ? null : value.asText();
+    }
+
     // ==================== 前端 JSON ====================
 
-    static ObjectNode apiJson(MapPeek.Report report) {
+    static ObjectNode apiJson(Report report) {
         ObjectNode root = MAPPER.createObjectNode();
         root.put("generatedAt", LocalDateTime.now().withNano(0).toString());
         root.put("tool", "mappeek");
+        root.put("toolVersion", MapPeek.VERSION);
+        root.put("schemaVersion", SCHEMA_VERSION);
         root.put("note", "字段类型为静态分析尽力推断，confidence=low 的字段需人工确认");
         ArrayNode apis = root.putArray("apis");
-        for (MapPeek.ApiModel api : report.apis) {
+        for (ApiModel api : report.apis) {
             ObjectNode node = apis.addObject();
             node.put("key", api.key);
             node.put("tag", api.tag);
@@ -88,11 +164,11 @@ final class Exporters {
         return root;
     }
 
-    static ObjectNode fieldsNode(java.util.Map<String, MapPeek.FieldModel> fieldMap) {
+    static ObjectNode fieldsNode(java.util.Map<String, FieldModel> fieldMap) {
         ObjectNode node = MAPPER.createObjectNode();
         node.put("count", fieldMap.size());
         ArrayNode fields = node.putArray("fields");
-        for (MapPeek.FieldModel f : fieldMap.values()) {
+        for (FieldModel f : fieldMap.values()) {
             ObjectNode item = fields.addObject();
             item.put("name", f.name);
             item.put("type", f.type);
@@ -112,7 +188,7 @@ final class Exporters {
 
     // ==================== OpenAPI 3 ====================
 
-    static ObjectNode openApi(MapPeek.Report report) {
+    static ObjectNode openApi(Report report) {
         ObjectNode root = MAPPER.createObjectNode();
         root.put("openapi", "3.0.3");
         ObjectNode info = root.putObject("info");
@@ -122,7 +198,7 @@ final class Exporters {
 
         ArrayNode tagNodes = root.putArray("tags");
         Set<String> seenTags = new HashSet<>();
-        for (MapPeek.ApiModel api : report.apis) {
+        for (ApiModel api : report.apis) {
             if (api.tag == null || !seenTags.add(api.tag)) {
                 continue;
             }
@@ -140,7 +216,7 @@ final class Exporters {
         ObjectNode schemas = root.putObject("components").putObject("schemas");
         Set<String> usedOperationIds = new HashSet<>();
 
-        for (MapPeek.ApiModel api : report.apis) {
+        for (ApiModel api : report.apis) {
             String simple = simpleClassName(api.key);
             String methodName = methodNameOf(api.key);
             String base = simple + capital(methodName);
@@ -173,7 +249,7 @@ final class Exporters {
                             .set("schema", ref(schemaName));
                 } else {
                     ArrayNode parameters = operation.putArray("parameters");
-                    for (MapPeek.FieldModel f : api.requestFields.values()) {
+                    for (FieldModel f : api.requestFields.values()) {
                         if (f.name.contains("*")) {
                             continue;
                         }
@@ -224,14 +300,14 @@ final class Exporters {
         SchemaNode wildcard;
     }
 
-    static ObjectNode schema(Collection<MapPeek.FieldModel> fields) {
+    static ObjectNode schema(Collection<FieldModel> fields) {
         return schemaWithRoot(fields, 0);
     }
 
     /** rootDepth>0 时把对象 Schema 包成 N 层 type=array，用于 List<DTO> / List<List<DTO>> */
-    static ObjectNode schemaWithRoot(Collection<MapPeek.FieldModel> fields, int rootDepth) {
+    static ObjectNode schemaWithRoot(Collection<FieldModel> fields, int rootDepth) {
         SchemaNode root = new SchemaNode();
-        for (MapPeek.FieldModel f : fields) {
+        for (FieldModel f : fields) {
             SchemaNode current = root;
             String[] parts = f.name.split("\\.");
             for (int i = 0; i < parts.length; i++) {
@@ -273,7 +349,7 @@ final class Exporters {
         return current;
     }
 
-    static void applyInfo(SchemaNode node, MapPeek.FieldModel f) {
+    static void applyInfo(SchemaNode node, FieldModel f) {
         if (f.type != null) {
             node.type = f.type;
         }
@@ -289,8 +365,8 @@ final class Exporters {
 
     static ObjectNode emitSchemaNode(SchemaNode node) {
         boolean hasChildren = !node.children.isEmpty() || node.wildcard != null;
-        String type = hasChildren ? "object"
-                : (node.type == null || "array".equals(node.type) ? "object" : node.type);
+        // 与 IDE 预览共用同一套结构规则，避免“预览是数组、导出成对象”这类不一致
+        String type = SchemaRules.resolveType(hasChildren, node.arrayDepth, node.type);
         SchemaNode body = node;
         ObjectNode object = MAPPER.createObjectNode();
         object.put("type", type);
@@ -307,6 +383,9 @@ final class Exporters {
             }
         } else if ("object".equals(type)) {
             object.putObject("properties");
+        } else if ("array".equals(type)) {
+            // 元素类型未知，与 IDE 预览保持一致，按字符串数组输出
+            object.putObject("items").put("type", "string");
         }
         if (body.wildcard != null) {
             object.set("additionalProperties", emitSchemaNode(body.wildcard));
@@ -329,11 +408,11 @@ final class Exporters {
 
     // ==================== Markdown ====================
 
-    static String markdown(MapPeek.Report report) {
+    static String markdown(Report report) {
         StringBuilder sb = new StringBuilder();
         sb.append("# 接口字段文档\n\n");
         sb.append("> 由 MapPeek M0 从源码自动生成。类型为静态推断，置信度 low 的字段请人工核对。\n\n");
-        for (MapPeek.ApiModel api : report.apis) {
+        for (ApiModel api : report.apis) {
             sb.append("## ").append(api.httpMethod).append(" `").append(api.path).append("`");
             if (api.summary != null) {
                 sb.append(" — ").append(api.summary);
@@ -371,13 +450,13 @@ final class Exporters {
         return sb.toString();
     }
 
-    static void appendTable(StringBuilder sb, java.util.Map<String, MapPeek.FieldModel> fieldMap) {
+    static void appendTable(StringBuilder sb, java.util.Map<String, FieldModel> fieldMap) {
         if (fieldMap.isEmpty()) {
             sb.append("暂未识别到字段。\n\n");
             return;
         }
         sb.append("| 字段 | 类型 | 必填 | 说明 | 置信度 |\n|---|---|---|---|---|\n");
-        for (MapPeek.FieldModel f : fieldMap.values()) {
+        for (FieldModel f : fieldMap.values()) {
             sb.append("| `").append(f.name).append("` | ").append(typeLabel(f)).append(" | ")
                     .append(f.required ? "是" : "否").append(" | ")
                     .append(f.description == null ? "-" : f.description.replace("|", "\\|")).append(" | ")
@@ -386,7 +465,7 @@ final class Exporters {
         sb.append('\n');
     }
 
-    static String typeLabel(MapPeek.FieldModel f) {
+    static String typeLabel(FieldModel f) {
         if (f.format != null) {
             return f.type + "(" + f.format + ")";
         }
@@ -405,11 +484,11 @@ final class Exporters {
         LinkedHashMap<String, Node> children = new LinkedHashMap<>();
     }
 
-    static void writeDtos(Path outDir, MapPeek.Report report) throws IOException {
+    static void writeDtos(Path outDir, Report report) throws IOException {
         Path dir = outDir.resolve("dto");
         Files.createDirectories(dir);
         Set<String> used = new HashSet<>();
-        for (MapPeek.ApiModel api : report.apis) {
+        for (ApiModel api : report.apis) {
             String simple = simpleClassName(api.key);
             String method = capital(methodNameOf(api.key));
             if (api.mapIn) {
@@ -421,8 +500,8 @@ final class Exporters {
         }
     }
 
-    static void emitDto(Path dir, Set<String> used, String baseName, MapPeek.ApiModel api,
-                        String roleLabel, Collection<MapPeek.FieldModel> fields) throws IOException {
+    static void emitDto(Path dir, Set<String> used, String baseName, ApiModel api,
+                        String roleLabel, Collection<FieldModel> fields) throws IOException {
         String className = baseName;
         int suffix = 2;
         while (!used.add(className)) {
@@ -442,13 +521,14 @@ final class Exporters {
         sb.append("public class ").append(className).append(" {\n\n");
         emitFields(sb, root, "    ");
         sb.append("}\n");
-        Files.writeString(dir.resolve(className + ".java"), sb.toString(), StandardCharsets.UTF_8);
+        Files.createDirectories(dir);
+        MapPeek.writeAtomic(dir.resolve(className + ".java"), sb.toString());
     }
 
-    static Node tree(Collection<MapPeek.FieldModel> fields) {
+    static Node tree(Collection<FieldModel> fields) {
         Node root = new Node();
         root.name = "Root";
-        for (MapPeek.FieldModel f : fields) {
+        for (FieldModel f : fields) {
             String[] parts = f.name.split("\\.");
             Node current = root;
             for (int i = 0; i < parts.length; i++) {

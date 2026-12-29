@@ -18,10 +18,13 @@ import org.jetbrains.annotations.NotNull;
 
 import javax.swing.BorderFactory;
 import javax.swing.DefaultCellEditor;
+import javax.swing.DropMode;
 import javax.swing.Icon;
+import javax.swing.border.Border;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
+import javax.swing.JComponent;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
@@ -31,7 +34,9 @@ import javax.swing.JTextArea;
 import javax.swing.JTextField;
 import javax.swing.RowSorter;
 import javax.swing.SortOrder;
+import javax.swing.SwingUtilities;
 import javax.swing.Timer;
+import javax.swing.TransferHandler;
 import javax.swing.event.TableModelEvent;
 import javax.swing.JTabbedPane;
 import javax.swing.plaf.basic.BasicComboBoxEditor;
@@ -55,7 +60,10 @@ import java.awt.event.FocusAdapter;
 import java.awt.event.FocusEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.awt.datatransfer.DataFlavor;
 import java.awt.datatransfer.StringSelection;
+import java.awt.datatransfer.Transferable;
+import java.awt.datatransfer.UnsupportedFlavorException;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -64,6 +72,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -103,6 +112,7 @@ final class FieldsPanel extends JPanel {
     private final JTextArea preview = new JTextArea();
     private final JLabel statusLabel = new JLabel();
     private final Timer autoSaveTimer;
+    private final Timer previewTimer;
     private TableRowSorter<DefaultTableModel> requestSorter;
     private TableRowSorter<DefaultTableModel> responseSorter;
     private JButton rescanButton;
@@ -126,6 +136,8 @@ final class FieldsPanel extends JPanel {
     private boolean regenPending;
     private boolean rescanning;
     private boolean copyWhenReady;
+    /** 树序重建会改写 model，必须挪出 model 事件，事件里连续改写会让表格的行映射数组越界 */
+    private boolean treeRebuildScheduled;
 
     FieldsPanel(Project project) {
         super(new BorderLayout());
@@ -146,6 +158,15 @@ final class FieldsPanel extends JPanel {
         // 编辑停下后自动落盘并重新生成文档，避免手动点保存
         this.autoSaveTimer = new Timer(900, e -> autoSave());
         autoSaveTimer.setRepeats(false);
+        // 预览防抖：连续编辑时只重建一次，避免每个单元格变化都全量序列化当前接口
+        this.previewTimer = new Timer(200, e -> {
+            if (!isDisplayable()) {
+                ((Timer) e.getSource()).stop();
+                return;
+            }
+            updatePreview();
+        });
+        previewTimer.setRepeats(false);
 
         preview.setEditable(false);
         preview.setLineWrap(false);
@@ -220,18 +241,22 @@ final class FieldsPanel extends JPanel {
 
         JPanel actions = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
         JButton save = button(I18n.t("Save", "保存"), this::save);
-        save.setToolTipText(I18n.t("Saves the edits and regenerates the docs",
-                "保存当前编辑并重新生成文档"));
+        save.setToolTipText(I18n.t(
+                "Saves the edits and regenerates the docs from the last scan result; "
+                        + "source changes need \"Rescan\"",
+                "保存编辑并按上次扫描的结构重生成文档；源码有改动请用「重新扫描」"));
         actions.add(save);
         JButton reload = new JButton(I18n.t("Reload", "重载"), AllIcons.Actions.Refresh);
-        reload.setToolTipText(I18n.t("Reloads the saved edit result without scanning the source again",
-                "重新读取已保存的编辑结果，不重新扫描源码"));
+        reload.setToolTipText(I18n.t(
+                "Discards unsaved edits and reloads the saved result from disk; no scan, no doc changes",
+                "丢弃界面上的未保存改动，重新读取磁盘上已保存的结果；不扫描源码、不改文档"));
         reload.addActionListener(e -> reload(currentDir));
         actions.add(reload);
         rescanButton = new JButton(I18n.t("Rescan", "重新扫描"), AllIcons.Actions.Execute);
         rescanButton.setToolTipText(I18n.t(
-                "Scans the source again and restores deleted fields; descriptions and titles are kept",
-                "从源码重新扫描并恢复已删除的参数，已填写的说明与标题会保留"));
+                "Rebuilds the fields from source: deleted fields come back, descriptions and titles are kept, "
+                        + "and fields that no longer exist in source are dropped",
+                "以源码为准重建字段：被删的参数会恢复，已填写的说明与标题保留，源码里已不存在的字段会被清除"));
         rescanButton.addActionListener(e -> rescan());
         actions.add(rescanButton);
         treeToggle.setToolTipText(I18n.t(
@@ -261,6 +286,19 @@ final class FieldsPanel extends JPanel {
         previewHeader.add(button(I18n.t("Copy Request", "复制入参"),
                 () -> copy(buildSchema("request"),
                         I18n.t("Request JSON Schema copied", "入参 JSON Schema 已复制"))));
+        JButton apifox = button(I18n.t("Copy Request (Apifox)", "复制入参(Apifox)"),
+                () -> copyApifox("request"));
+        apifox.setToolTipText(I18n.t("Copies the current API's request parameters as "
+                        + "parameterName,type,required,example,constant,description "
+                        + "lines for Apifox batch edit",
+                "按 Apifox「批量编辑」逗号模式复制当前接口入参：参数名,类型,必需,示例值,固定参数值,说明"));
+        previewHeader.add(apifox);
+        JButton apifoxResponse = button(I18n.t("Copy Response (Apifox)", "复制出参(Apifox)"),
+                () -> copyApifox("response"));
+        apifoxResponse.setToolTipText(I18n.t("Copies the current API's response parameters in "
+                        + "the same Apifox batch-edit format",
+                "按 Apifox「批量编辑」逗号模式复制当前接口出参，格式与入参一致"));
+        previewHeader.add(apifoxResponse);
         previewHeader.add(button(I18n.t("Copy Response", "复制出参"),
                 () -> copy(buildSchema("response"),
                         I18n.t("Response JSON Schema copied", "出参 JSON Schema 已复制"))));
@@ -317,6 +355,10 @@ final class FieldsPanel extends JPanel {
         t.putClientProperty("mappeek.direction", direction);
         t.getTableHeader().setReorderingAllowed(false);
         installTreeMouse(t);
+        // 参数行也支持直接拖到目标行上调整顺序
+        t.setTransferHandler(new FieldReorderHandler(t));
+        t.setDragEnabled(true);
+        t.setDropMode(DropMode.INSERT_ROWS);
         TableRowSorter<DefaultTableModel> sorter = new TableRowSorter<>(model);
         sorter.setRowFilter(new DirectionApiFilter(direction));
         t.setRowSorter(sorter);
@@ -390,7 +432,7 @@ final class FieldsPanel extends JPanel {
     }
 
     /** 插件版本，构建时由 build.ps1 同步自 project.properties 的 plugin.version */
-    private static final String PLUGIN_VERSION = "0.1.5";
+    private static final String PLUGIN_VERSION = "0.1.6";
 
     /** 界面上显示插件版本，便于确认运行的是哪一次构建 */
     private static String buildVersion() {
@@ -623,7 +665,7 @@ final class FieldsPanel extends JPanel {
             if (!treeMode) {
                 label.setText(full);
                 label.setIcon(null);
-                label.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 0));
+                label.setBorder(treeBorder(0));
                 label.setToolTipText(null);
                 return label;
             }
@@ -631,11 +673,27 @@ final class FieldsPanel extends JPanel {
             boolean parent = parentFields.contains(scopeKey(direction, currentApi(), full));
             boolean collapsed = collapsedFields.contains(scopeKey(direction, currentApi(), full));
             label.setText(treeLeaf(full));
-            label.setBorder(BorderFactory.createEmptyBorder(0, depth * 12, 0, 0));
-            label.setIcon(parent ? new ArrowIcon(!collapsed) : BlankIcon.INSTANCE);
+            label.setBorder(treeBorder(depth));
+            // 复用静态图标与缩进边框：渲染器每次重绘都会被调用，避免每次都分配新对象
+            label.setIcon(parent ? (collapsed ? COLLAPSED_ICON : EXPANDED_ICON) : BlankIcon.INSTANCE);
             label.setToolTipText(full);
             return label;
         }
+    }
+
+    private static final Icon EXPANDED_ICON = new ArrowIcon(true);
+    private static final Icon COLLAPSED_ICON = new ArrowIcon(false);
+    private static final Border[] DEPTH_BORDERS = new Border[16];
+
+    /** 按层级复用缩进边框，避免渲染器每个单元格每次重绘都新建 Border */
+    private static Border treeBorder(int depth) {
+        int d = Math.max(0, Math.min(depth, DEPTH_BORDERS.length - 1));
+        Border border = DEPTH_BORDERS[d];
+        if (border == null) {
+            border = BorderFactory.createEmptyBorder(0, d * 12, 0, 0);
+            DEPTH_BORDERS[d] = border;
+        }
+        return border;
     }
 
     /** 展开/折叠三角图标 */
@@ -690,11 +748,21 @@ final class FieldsPanel extends JPanel {
         }
     }
 
-    /** 每个方向表格上方提供手动新增/删除参数；删除需要先选中并二次确认 */
+    /** 每个方向表格上方提供手动新增/删除/上移下移参数；删除需要先选中并二次确认 */
     private JPanel tablePanel(JTable table, String direction) {
         JButton add = new JButton(I18n.t("Add", "添加"), AllIcons.General.Add);
         add.setToolTipText(I18n.t("Adds a parameter to the current API", "为当前接口添加一个参数"));
         add.addActionListener(e -> addRow(direction, table));
+        JButton up = new JButton(I18n.t("Up", "上移"), AllIcons.Actions.MoveUp);
+        up.setToolTipText(I18n.t("Moves the selected parameter and its sub-fields one position up; "
+                        + "rows can also be dragged directly",
+                "把选中的参数（含子字段）上移一位，也可以直接拖动行调整顺序"));
+        up.addActionListener(e -> moveField(table, -1));
+        JButton down = new JButton(I18n.t("Down", "下移"), AllIcons.Actions.MoveDown);
+        down.setToolTipText(I18n.t("Moves the selected parameter and its sub-fields one position down; "
+                        + "rows can also be dragged directly",
+                "把选中的参数（含子字段）下移一位，也可以直接拖动行调整顺序"));
+        down.addActionListener(e -> moveField(table, 1));
         JButton delete = new JButton(I18n.t("Delete", "删除"), AllIcons.General.Remove);
         delete.setEnabled(false);
         delete.setToolTipText(I18n.t("Deletes the selected parameters; they can be restored with Rescan",
@@ -713,6 +781,8 @@ final class FieldsPanel extends JPanel {
         JPanel bar = new JPanel(new BorderLayout());
         JPanel addBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 2));
         addBar.add(add);
+        addBar.add(up);
+        addBar.add(down);
         JPanel deleteBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 2));
         deleteBar.add(delete);
         bar.add(addBar, BorderLayout.WEST);
@@ -721,6 +791,338 @@ final class FieldsPanel extends JPanel {
         panel.add(bar, BorderLayout.NORTH);
         panel.add(new JScrollPane(table), BorderLayout.CENTER);
         return panel;
+    }
+
+    /**
+     * 上移/下移当前参数：只在同一个接口、同一方向内调整同级字段的顺序，
+     * 子字段随父节点整体移动，顺序会写回 CSV 并作为导出文档的字段顺序。
+     */
+    private void moveField(JTable table, int delta) {
+        if (rescanning || currentDir == null) {
+            return;
+        }
+        if (table.isEditing() && !table.getCellEditor().stopCellEditing()) {
+            return;
+        }
+        int[] selected = table.getSelectedRows();
+        if (selected.length == 0) {
+            statusLabel.setText(I18n.t("Select a parameter to move first", "请先选中要移动的参数"));
+            return;
+        }
+        int modelRow = table.convertRowIndexToModel(selected[0]);
+        if (modelRow < 0 || modelRow >= model.getRowCount() || modelRow >= rows.size()) {
+            return;
+        }
+        List<String[]> snapshot = snapshotRows();
+        String api = snapshot.get(modelRow)[0];
+        String dir = snapshot.get(modelRow)[1];
+        String field = snapshot.get(modelRow)[2].trim();
+        String parent = parentOf(field);
+        LinkedHashMap<String, List<String>> children = fieldChildrenOf(snapshot, api, dir);
+        List<String> siblings = children.get(parent);
+        if (siblings == null || !siblings.contains(field)) {
+            return;
+        }
+        int index = siblings.indexOf(field);
+        int target = index + delta;
+        if (target < 0 || target >= siblings.size()) {
+            statusLabel.setText(delta < 0
+                    ? I18n.t("Already the first parameter", "已经是第一个参数了")
+                    : I18n.t("Already the last parameter", "已经是最后一个参数了"));
+            return;
+        }
+        Collections.swap(siblings, index, target);
+        applyFieldOrder(snapshot, api, dir, children, siblings, field);
+    }
+
+    /** 拖动参数行调整顺序：拖到目标行上，整块落到目标兄弟之前或之后 */
+    private void moveFieldTo(JTable table, int fromModelRow, int dropViewRow) {
+        if (rescanning || currentDir == null || fromModelRow < 0) {
+            return;
+        }
+        if (table.isEditing() && !table.getCellEditor().stopCellEditing()) {
+            return;
+        }
+        List<String[]> snapshot = snapshotRows();
+        if (fromModelRow >= snapshot.size()) {
+            return;
+        }
+        String api = snapshot.get(fromModelRow)[0];
+        String dir = snapshot.get(fromModelRow)[1];
+        String field = snapshot.get(fromModelRow)[2].trim();
+        LinkedHashMap<String, List<String>> children = fieldChildrenOf(snapshot, api, dir);
+        List<String> siblings = children.get(parentOf(field));
+        if (siblings == null || !siblings.contains(field)) {
+            return;
+        }
+        // 表格当前显示顺序，用于把拖放位置换算成同级字段
+        List<Integer> viewOrder = new ArrayList<>();
+        for (int viewRow = 0; viewRow < table.getRowCount(); viewRow++) {
+            int modelRow = table.convertRowIndexToModel(viewRow);
+            if (modelRow >= 0 && modelRow < snapshot.size()) {
+                viewOrder.add(modelRow);
+            }
+        }
+        int fromView = viewOrder.indexOf(fromModelRow);
+        if (fromView < 0 || dropViewRow == fromView || dropViewRow == fromView + 1) {
+            return; // 原位落下，不需要移动
+        }
+        List<String> order = new ArrayList<>(siblings);
+        order.remove(field);
+        int position = order.size();
+        if (dropViewRow <= 0) {
+            position = 0;
+        } else if (dropViewRow < viewOrder.size()) {
+            // 按同级字段在表格里的整块范围判断落点：落在块的上半部分放前面，下半部分放后面
+            for (int i = 0; i < order.size(); i++) {
+                String sibling = order.get(i);
+                int start = -1;
+                int end = -1;
+                for (int viewRow = 0; viewRow < viewOrder.size(); viewRow++) {
+                    String rowField = snapshot.get(viewOrder.get(viewRow))[2].trim();
+                    if (isSelfOrDescendant(rowField, sibling)) {
+                        if (start < 0) {
+                            start = viewRow;
+                        }
+                        end = viewRow;
+                    }
+                }
+                if (start < 0) {
+                    continue;
+                }
+                if (dropViewRow <= start) {
+                    position = i;
+                    break;
+                }
+                if (dropViewRow <= end) {
+                    position = i + (dropViewRow > start + (end - start) / 2 ? 1 : 0);
+                    break;
+                }
+            }
+        }
+        if (position == siblings.indexOf(field)) {
+            return;
+        }
+        order.add(position, field);
+        applyFieldOrder(snapshot, api, dir, children, order, field);
+    }
+
+    /** 同名字段或它的子孙都属于同一个移动块 */
+    private static boolean isSelfOrDescendant(String field, String parent) {
+        return field.equals(parent) || isDescendantField(field, parent);
+    }
+
+    /** 按新的同级顺序重排该接口+方向的行，并刷新表格 */
+    private void applyFieldOrder(List<String[]> snapshot, String api, String dir,
+                                 LinkedHashMap<String, List<String>> children,
+                                 List<String> order, String field) {
+        children.put(parentOf(field), order);
+        List<String> newOrder = orderedFields(children);
+        // 按新顺序重排该接口+方向的行，放回原来的位置，其他接口的行不动
+        List<String[]> group = new ArrayList<>();
+        for (String[] row : snapshot) {
+            if (api.equals(row[0]) && dir.equalsIgnoreCase(row[1])) {
+                group.add(row);
+            }
+        }
+        List<String[]> sorted = new ArrayList<>();
+        for (String name : newOrder) {
+            for (String[] row : group) {
+                if (name.equals(row[2].trim())) {
+                    sorted.add(row);
+                }
+            }
+        }
+        for (String[] row : group) {
+            if (!newOrder.contains(row[2].trim())) {
+                sorted.add(row);
+            }
+        }
+        int next = 0;
+        for (int i = 0; i < snapshot.size(); i++) {
+            String[] row = snapshot.get(i);
+            if (api.equals(row[0]) && dir.equalsIgnoreCase(row[1])) {
+                snapshot.set(i, sorted.get(next++));
+            }
+        }
+        rows = snapshot;
+        renderRows(field);
+    }
+
+    /** 参数行拖动排序：把行拖到目标位置后调整同级顺序，子字段随父节点整体移动 */
+    private final class FieldReorderHandler extends TransferHandler {
+        private final JTable table;
+
+        FieldReorderHandler(JTable table) {
+            this.table = table;
+        }
+
+        @Override
+        public int getSourceActions(JComponent c) {
+            return MOVE;
+        }
+
+        @Override
+        protected Transferable createTransferable(JComponent c) {
+            int viewRow = table.getSelectedRow();
+            if (viewRow < 0 || rescanning || currentDir == null) {
+                return null;
+            }
+            return new RowTransfer(table.convertRowIndexToModel(viewRow));
+        }
+
+        @Override
+        public boolean canImport(TransferSupport support) {
+            return support.isDrop() && support.getComponent() == table
+                    && support.isDataFlavorSupported(RowTransfer.FLAVOR);
+        }
+
+        @Override
+        public boolean importData(TransferSupport support) {
+            if (!canImport(support)) {
+                return false;
+            }
+            try {
+                Object data = support.getTransferable().getTransferData(RowTransfer.FLAVOR);
+                JTable.DropLocation location = (JTable.DropLocation) support.getDropLocation();
+                moveFieldTo(table, (Integer) data, location.getRow());
+                return true;
+            } catch (UnsupportedFlavorException | IOException ex) {
+                return false;
+            }
+        }
+    }
+
+    /** 拖动中的行号，只在工具窗口内部流转 */
+    private static final class RowTransfer implements Transferable {
+        static final DataFlavor FLAVOR = new DataFlavor(Integer.class, "MapPeek field row");
+
+        private final int row;
+
+        RowTransfer(int row) {
+            this.row = row;
+        }
+
+        @Override
+        public DataFlavor[] getTransferDataFlavors() {
+            return new DataFlavor[]{FLAVOR};
+        }
+
+        @Override
+        public boolean isDataFlavorSupported(DataFlavor flavor) {
+            return FLAVOR.equals(flavor);
+        }
+
+        @Override
+        public Object getTransferData(DataFlavor flavor) throws UnsupportedFlavorException {
+            if (!isDataFlavorSupported(flavor)) {
+                throw new UnsupportedFlavorException(flavor);
+            }
+            return row;
+        }
+    }
+
+    /** 把界面上的编辑结果同步成一份新的字段行，供排序时使用 */
+    private List<String[]> snapshotRows() {
+        List<String[]> out = new ArrayList<>();
+        for (int i = 0; i < model.getRowCount() && i < rows.size(); i++) {
+            String[] copy = Arrays.copyOf(rows.get(i), 12);
+            copy[2] = fieldAt(i);
+            copy[3] = typeAt(i);
+            Object desc = model.getValueAt(i, 6);
+            copy[6] = desc == null ? "" : desc.toString().trim();
+            out.add(copy);
+        }
+        return out;
+    }
+
+    /** 字段的直接父路径：a.b -> a，a[].b -> a[]，顶层字段 -> 空串 */
+    private static String parentOf(String field) {
+        int i = field.lastIndexOf('.');
+        return i > 0 ? field.substring(0, i) : "";
+    }
+
+    /** 该接口+方向的字段层级：父路径 -> 子字段名，子字段按首次出现顺序排列 */
+    private static LinkedHashMap<String, List<String>> fieldChildrenOf(
+            List<String[]> list, String api, String dir) {
+        LinkedHashMap<String, List<String>> children = new LinkedHashMap<>();
+        for (String[] row : list) {
+            if (!api.equals(row[0]) || !dir.equalsIgnoreCase(row[1])) {
+                continue;
+            }
+            String field = row[2] == null ? "" : row[2].trim();
+            if (field.isEmpty()) {
+                continue;
+            }
+            List<String> names = children.computeIfAbsent(parentOf(field), k -> new ArrayList<>());
+            if (!names.contains(field)) {
+                names.add(field);
+            }
+        }
+        return children;
+    }
+
+    /** 先序遍历字段层级，得到父节点在前、子树连续的字段顺序 */
+    private static List<String> orderedFields(Map<String, List<String>> children) {
+        List<String> out = new ArrayList<>();
+        appendFields(children, "", out);
+        for (List<String> names : children.values()) {
+            for (String name : names) {
+                if (!out.contains(name)) {
+                    out.add(name);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static void appendFields(Map<String, List<String>> children, String parent,
+                                     List<String> out) {
+        for (String name : children.getOrDefault(parent, List.of())) {
+            if (out.contains(name)) {
+                continue;
+            }
+            out.add(name);
+            appendFields(children, name, out);
+        }
+    }
+
+    /** 用 rows 重建表格，并重新计算树序、过滤与预览；selectField 用于移动后保持选中 */
+    private void renderRows(String selectField) {
+        boolean previous = loading;
+        loading = true;
+        try {
+            model.setRowCount(0);
+            for (String[] r : rows) {
+                model.addRow(new Object[]{r[0], r.length > 7 ? r[7] : "", r[1], r[2],
+                        normalizeType(r[3], "string"), r[5], r[6], ""});
+            }
+        } finally {
+            loading = previous;
+        }
+        rebuildTreeMeta();
+        refreshFilters();
+        updateTabTitles();
+        updatePreview();
+        if (selectField != null) {
+            for (int i = 0; i < rows.size(); i++) {
+                if (!selectField.equals(fieldAt(i))) {
+                    continue;
+                }
+                for (JTable target : new JTable[]{requestTable, responseTable}) {
+                    int index = target.convertRowIndexToView(i);
+                    if (index >= 0) {
+                        target.setRowSelectionInterval(index, index);
+                        target.scrollRectToVisible(target.getCellRect(index, 3, true));
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        dirty = true;
+        statusLabel.setText(I18n.t("Pending save...", "待保存…"));
+        autoSaveTimer.restart();
     }
 
     private void addRow(String direction, JTable table) {
@@ -950,7 +1352,7 @@ final class FieldsPanel extends JPanel {
         markEndpointEdited(deletedRows, apiKey, endpoint);
         dirty = true;
         statusLabel.setText(I18n.t("Pending save...", "待保存…"));
-        updatePreview();
+        schedulePreviewUpdate();
         rebuildApiCombo();
         autoSaveTimer.restart();
     }
@@ -1056,7 +1458,7 @@ final class FieldsPanel extends JPanel {
         }
         if (changed) {
             dirty = true;
-            updatePreview();
+            schedulePreviewUpdate();
             statusLabel.setText(I18n.t("Pending save...", "待保存…"));
             autoSaveTimer.restart();
         }
@@ -1201,32 +1603,9 @@ final class FieldsPanel extends JPanel {
         return normalizeType(cell == null ? "" : cell.toString(), "string");
     }
 
-    /** 把 Java / 数据库类型归一成 JSON Schema 类型，空值回退到扫描结果 */
+    /** 把 Java / 数据库类型归一成 JSON Schema 类型，规则与核心共用 TextRules，空值回退到扫描结果 */
     static String normalizeType(String raw, String fallback) {
-        String t = raw == null ? "" : raw.trim().toLowerCase(java.util.Locale.ROOT);
-        if (t.isEmpty()) {
-            return fallback;
-        }
-        if (t.contains("[]") || t.contains("list") || t.contains("set")
-                || t.contains("collection") || t.contains("array")) {
-            return "array";
-        }
-        if (t.contains("map") || t.contains("object") || t.contains("jsonobject")
-                || t.equals("dto") || t.endsWith("dto") || t.endsWith("vo")) {
-            return "object";
-        }
-        if (t.contains("integer") || t.equals("int") || t.equals("long")
-                || t.contains("short") || t.contains("biginteger")) {
-            return "integer";
-        }
-        if (t.equals("number") || t.contains("double") || t.contains("float")
-                || t.contains("bigdecimal") || t.contains("decimal")) {
-            return "number";
-        }
-        if (t.equals("boolean") || t.contains("bool")) {
-            return "boolean";
-        }
-        return "string";
+        return mappeek.TextRules.normalizeType(raw, fallback);
     }
 
     private void updateTabTitles() {
@@ -1358,15 +1737,38 @@ final class FieldsPanel extends JPanel {
         if (loading) {
             return;
         }
-        rebuildTreeMeta();
+        scheduleTreeRebuild();
         updateTabTitles();
-        updatePreview();
+        schedulePreviewUpdate();
         if (currentDir == null) {
             return;
         }
         dirty = true;
         statusLabel.setText(I18n.t("Pending save...", "待保存…"));
         autoSaveTimer.restart();
+    }
+
+    /**
+     * 树序需要写回 model，但不能在 model 事件里同步写：
+     * 插入行时行排序器的映射还没刷新完，此时再触发单元格更新会让 JTable 用旧的行数换算视图行号而越界。
+     * 统一合并到本次事件处理结束之后再重建。
+     */
+    private void scheduleTreeRebuild() {
+        if (treeRebuildScheduled) {
+            return;
+        }
+        treeRebuildScheduled = true;
+        SwingUtilities.invokeLater(() -> {
+            treeRebuildScheduled = false;
+            if (loading) {
+                return;
+            }
+            rebuildTreeMeta();
+            // 树序变了要重新过滤排序，否则新增行会停在表格末尾
+            refreshFilters();
+            requestTable.repaint();
+            responseTable.repaint();
+        });
     }
 
     // ==================== 保存与生成 ====================
@@ -1431,6 +1833,9 @@ final class FieldsPanel extends JPanel {
         regenerating = true;
         statusLabel.setText(I18n.t("Updating docs...", "正在更新文档…"));
         final Path dir = currentDir;
+        final String src = props.get("src");
+        // 有结构快照时只重生成文档，不解析源码；老目录没有快照才回退到全量扫描
+        final boolean docsOnly = Files.isRegularFile(dir.resolve("mappeek-model.json"));
         ProgressManager.getInstance().run(new Task.Backgroundable(project,
                 I18n.t("MapPeek: Updating docs", "MapPeek：更新文档"), false) {
             @Override
@@ -1439,8 +1844,10 @@ final class FieldsPanel extends JPanel {
                         "正在按最新字段更新文档"));
                 indicator.setIndeterminate(true);
                 try {
-                    ScanAction.RunResult result = ScanAction.runRaw(project, props.get("src"),
-                            props.get("resolve"), props.get("only"), props.get("level"), dir);
+                    ScanAction.RunResult result = docsOnly
+                            ? ScanAction.runDocs(project, src, dir)
+                            : ScanAction.runRaw(project, src, props.get("resolve"),
+                                    props.get("only"), props.get("level"), dir);
                     ApplicationManager.getApplication().invokeLater(
                             () -> onRegenerated(dir, result, interactive));
                 } catch (IOException | InterruptedException ex) {
@@ -1484,7 +1891,7 @@ final class FieldsPanel extends JPanel {
 
     // ==================== 重新扫描 ====================
 
-    /** 从源码重新扫描：去掉删除标记让误删的字段回来，已填写的说明与标题继续回填 */
+    /** 从源码重新扫描：以源码结果为准重建字段，保留已填写的说明与标题，丢弃源码里已不存在的旧字段 */
     private void rescan() {
         if (rescanning) {
             return;
@@ -1547,7 +1954,7 @@ final class FieldsPanel extends JPanel {
                 indicator.setIndeterminate(true);
                 try {
                     ScanAction.RunResult result = ScanAction.runRaw(project, src, scanResolve,
-                            only, scanLevel, dir, cleanOverrides);
+                            only, scanLevel, dir, cleanOverrides, true);
                     ApplicationManager.getApplication().invokeLater(() -> onRescanned(dir, result));
                 } catch (IOException | InterruptedException ex) {
                     ApplicationManager.getApplication().invokeLater(() -> {
@@ -1582,8 +1989,9 @@ final class FieldsPanel extends JPanel {
         loadRows(dir);
         statusLabel.setText(I18n.t("Rescanned", "已重新扫描"));
         notifyUser(I18n.t("Parameters reloaded from source", "已从源码重新获取参数"),
-                I18n.t("Deleted scanned fields are back; descriptions and titles are kept.",
-                        "已删除的扫描字段已恢复，已填写的说明与标题保持不变。"),
+                I18n.t("Deleted fields are back, descriptions and titles are kept, "
+                                + "and fields no longer present in source were dropped.",
+                        "已删除的参数已恢复，说明与标题保持不变，源码里已不存在的字段已清除。"),
                 NotificationType.INFORMATION);
     }
 
@@ -1642,12 +2050,12 @@ final class FieldsPanel extends JPanel {
             Object typeCell = model.getValueAt(i, 4);
             String type = normalizeType(typeCell == null ? "" : typeCell.toString(), origin[3]);
             String summary = summaries.get(origin[0]);
-            out.add(new String[]{origin[0], origin[1], field, type, origin[4], origin[5],
+            out.add(withExtras(new String[]{origin[0], origin[1], field, type, origin[4], origin[5],
                     desc == null ? "" : desc.toString().trim(),
                     summary == null ? "" : summary, "false",
                     origin.length > 9 ? origin[9] : "false",
                     origin.length > 10 ? origin[10] : endpointOf(origin[0]),
-                    origin.length > 11 ? origin[11] : "false"});
+                    origin.length > 11 ? origin[11] : "false"}, origin));
             visibleKeys.add(origin[0] + "|" + origin[1] + "|" + field);
         }
         List<String[]> write = new ArrayList<>(out);
@@ -1657,7 +2065,8 @@ final class FieldsPanel extends JPanel {
             if (visibleKeys.contains(key)) {
                 continue; // 又被手动加回来了，删除标记失效
             }
-            String[] marker = Arrays.copyOf(deleted, 12);
+            // 固定列之外的扩展列一并复制，避免删除标记行把未知列丢掉
+            String[] marker = Arrays.copyOf(deleted, Math.max(12, deleted.length));
             marker[8] = "true";
             write.add(marker);
             keepDeleted.add(marker);
@@ -1682,6 +2091,16 @@ final class FieldsPanel extends JPanel {
         }
     }
 
+    /** 把来源行里固定 12 列之外的扩展列追加到新行，保证保存流程不丢未知列 */
+    private static String[] withExtras(String[] row, String[] origin) {
+        if (origin == null || origin.length <= row.length) {
+            return row;
+        }
+        String[] merged = Arrays.copyOf(row, origin.length);
+        System.arraycopy(origin, row.length, merged, row.length, origin.length - row.length);
+        return merged;
+    }
+
     private Map<String, String> readProps(Path file) {
         Map<String, String> map = new LinkedHashMap<>();
         if (!Files.isRegularFile(file)) {
@@ -1701,6 +2120,11 @@ final class FieldsPanel extends JPanel {
     }
 
     // ==================== 预览生成 ====================
+
+    /** 预览防抖入口：编辑过程中只重置计时器，停下后再重建一次预览文本 */
+    private void schedulePreviewUpdate() {
+        previewTimer.restart();
+    }
 
     private void updatePreview() {
         preview.setText(buildDocument());
@@ -1898,7 +2322,8 @@ final class FieldsPanel extends JPanel {
             }
             return schemaObject(node, indent);
         }
-        String type = jsonType(node.type);
+        // 类型与数组/对象判定和核心导出共用 SchemaRules，预览与文档不会再出现结构性分歧
+        String type = mappeek.SchemaRules.resolveType(false, 0, node.type);
         StringBuilder sb = new StringBuilder("{\n").append(pad(indent + 1))
                 .append(jsonStr("type")).append(": ").append(jsonStr(type));
         if (node.array || "array".equals(type)) {
@@ -1913,32 +2338,60 @@ final class FieldsPanel extends JPanel {
         return sb.toString();
     }
 
-    private static String jsonType(String raw) {
-        String type = raw == null ? "" : raw.toLowerCase();
-        if (type.contains("int") || type.contains("long") || type.contains("short")) {
-            return "integer";
-        }
-        if (type.contains("double") || type.contains("float") || type.contains("decimal")
-                || type.contains("number")) {
-            return "number";
-        }
-        if (type.contains("bool")) {
-            return "boolean";
-        }
-        if (type.contains("list") || type.contains("array")) {
-            return "array";
-        }
-        if (type.contains("map") || type.contains("object")) {
-            return "object";
-        }
-        return "string";
-    }
-
     private static String jsonStr(String value) {
         return "\"" + escape(value) + "\"";
     }
 
+    /**
+     * 复制当前接口的入参，格式与 Apifox「批量编辑」的逗号模式一致：
+     * 参数名,类型,必需,示例值,固定参数值,说明（示例值与固定参数值留空，说明含逗号时按 CSV 规范加引号）。
+     */
+    /** 按 Apifox「批量编辑」逗号模式复制当前接口的参数，direction 为 request / response */
+    private void copyApifox(String direction) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < model.getRowCount() && i < rows.size(); i++) {
+            String[] origin = rows.get(i);
+            if (!direction.equalsIgnoreCase(origin[1])) {
+                continue;
+            }
+            if (activeApi != null && !activeApi.equals(origin[0])) {
+                continue;
+            }
+            String field = fieldAt(i);
+            if (field.isEmpty()) {
+                continue;
+            }
+            Object desc = model.getValueAt(i, 6);
+            sb.append(FieldCsv.quote(field)).append(',')
+                    .append(typeAt(i)).append(',')
+                    .append("true".equalsIgnoreCase(origin[4]) ? "true" : "false").append(',')
+                    .append(',')
+                    .append(',')
+                    .append(FieldCsv.quote(desc == null ? "" : desc.toString().trim()))
+                    .append('\n');
+        }
+        if (sb.length() == 0) {
+            notifyUser(I18n.t("Nothing to copy", "没有可复制的参数"),
+                    I18n.t("Select an API with parameters first.", "请先选择一个有参数的接口。"),
+                    NotificationType.WARNING);
+            return;
+        }
+        boolean request = "request".equalsIgnoreCase(direction);
+        copy(sb.toString(),
+                request ? I18n.t("Request parameters copied in Apifox batch-edit format",
+                                "入参已按 Apifox 批量编辑格式复制")
+                        : I18n.t("Response parameters copied in Apifox batch-edit format",
+                                "出参已按 Apifox 批量编辑格式复制"),
+                I18n.t("Paste the lines into Apifox's batch edit box (comma mode).",
+                        "可直接粘贴到 Apifox 参数「批量编辑」的逗号模式输入框。"));
+    }
+
     private void copy(String text, String message) {
+        copy(text, message, I18n.t("Copied to clipboard; paste it into Apifox or any JSON Schema importer.",
+                "已复制到剪贴板，可直接导入 Apifox 等工具的 JSON Schema。"));
+    }
+
+    private void copy(String text, String message, String detail) {
         if (text == null || text.isEmpty()) {
             notifyUser(I18n.t("Nothing to copy", "没有可复制的内容"),
                     I18n.t("Run a scan or add field descriptions first.",
@@ -1946,9 +2399,7 @@ final class FieldsPanel extends JPanel {
             return;
         }
         CopyPasteManager.getInstance().setContents(new StringSelection(text));
-        notifyUser(message, I18n.t("Copied to clipboard; paste it into Apifox or any JSON Schema importer.",
-                        "已复制到剪贴板，可直接导入 Apifox 等工具的 JSON Schema。"),
-                NotificationType.INFORMATION);
+        notifyUser(message, detail, NotificationType.INFORMATION);
     }
 
     private void notifyUser(String title, String content, NotificationType type) {

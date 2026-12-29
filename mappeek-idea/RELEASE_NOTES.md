@@ -1,8 +1,8 @@
-# MapPeek <!-- version:begin -->0.1.5<!-- version:end --> 发布说明 / Release Notes
+# MapPeek <!-- version:begin -->0.1.6<!-- version:end --> 发布说明 / Release Notes
 
 ## 中文
 
-**版本**：<!-- version:begin -->0.1.5<!-- version:end -->　**发布日期**：2026-12-15　**兼容**：IntelliJ IDEA 2023.3 (233) 及以上
+**版本**：<!-- version:begin -->0.1.6<!-- version:end -->　**发布日期**：2026-12-29　**兼容**：IntelliJ IDEA 2023.3 (233) 及以上
 
 ### 一句话
 
@@ -58,14 +58,14 @@ JSON Schema 或 OpenAPI 3.0。
 
 ## English
 
-**Version**: <!-- version:begin -->0.1.5<!-- version:end -->　**Released**: 2026-12-15　**Requires**: IntelliJ IDEA 2023.3 (233) or later
+**Version**: <!-- version:begin -->0.1.6<!-- version:end -->　**Released**: 2026-12-29　**Requires**: IntelliJ IDEA 2023.3 (233) or later
 
 ### In one sentence
 
 Extract the request and response fields of `Map<String, Object>` endpoints from source code, confirm them
 inside the IDE, and export JSON Schema or OpenAPI 3.0 in one click.
 
-### What's changed in <!-- version:begin -->0.1.5<!-- version:end -->
+### What's changed in <!-- version:begin -->0.1.6<!-- version:end -->
 
 <!-- upgrade:en:begin -->
 - Reworked request-field inference: parses #{} placeholders in MyBatis XML and @Select SQL, covering select / insert / update / delete, include fragments, if conditions and foreach collections

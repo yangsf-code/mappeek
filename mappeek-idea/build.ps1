@@ -209,7 +209,7 @@ if (-not $SkipCoreBuild) {
 if (-not (Test-Path $toolJar)) { throw "缺少 mappeek.jar：请执行 mvn -f mappeek-core\pom.xml package" }
 
 # 编译插件源码：必须放在 FieldsPanel / plugin.xml 同步之后，否则内嵌版本号会落后一轮
-& $javac -encoding UTF-8 --release $javaRelease -cp "$IdeaHome\lib\*;$IdeaHome\plugins\java\lib\*" -d $classes (Get-ChildItem (Join-Path $root "src\main\java") -Recurse -Filter *.java | ForEach-Object { $_.FullName })
+& $javac -encoding UTF-8 --release $javaRelease -cp "$toolJar;$IdeaHome\lib\*;$IdeaHome\plugins\java\lib\*" -d $classes (Get-ChildItem (Join-Path $root "src\main\java") -Recurse -Filter *.java | ForEach-Object { $_.FullName })
 if ($LASTEXITCODE -ne 0) { throw "编译失败" }
 
 # 版本校验：jar 内 CLI 版本必须等于本次发版版本，防止漏跑 mvn 时把旧 jar 打进插件
