@@ -50,6 +50,7 @@ import javax.swing.RowFilter;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
+import java.awt.Container;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Graphics;
@@ -59,6 +60,8 @@ import java.awt.GridBagLayout;
 import java.awt.Insets;
 import java.awt.Rectangle;
 import java.awt.RenderingHints;
+import java.awt.event.ComponentAdapter;
+import java.awt.event.ComponentEvent;
 import java.awt.event.FocusAdapter;
 import java.awt.event.FocusEvent;
 import java.awt.event.MouseAdapter;
@@ -267,7 +270,7 @@ final class FieldsPanel extends JPanel {
         });
         addRow(top, gbc, 2, I18n.t("Title:", "标题："), titleField);
 
-        JPanel actions = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        JPanel actions = wrapBar(6, 0);
         JButton save = button(I18n.t("Save", "保存"), this::save);
         save.setToolTipText(I18n.t(
                 "Saves the edits and regenerates the docs from the last scan result; "
@@ -337,7 +340,7 @@ final class FieldsPanel extends JPanel {
         });
         addRow(top, gbc, 4, I18n.t("Find:", "搜索："), searchField);
 
-        JPanel previewHeader = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 4));
+        JPanel previewHeader = wrapBar(6, 4);
         previewHeader.add(new JLabel(I18n.t("Preview", "预览")));
         previewHeader.add(button(I18n.t("Copy Document", "复制文档"), this::copyOpenApi));
         previewHeader.add(button(I18n.t("Copy Request", "复制入参"),
@@ -834,6 +837,103 @@ final class FieldsPanel extends JPanel {
         }
     }
 
+    /**
+     * 按钮栏：工具窗口被拖窄时按钮自动折行，避免整排按钮被裁掉。
+     * 宽度仍按单行上报，高度按当前可用宽度计算，宽度变化后重新校验父容器以生效。
+     */
+    private static JPanel wrapBar(int hgap, int vgap) {
+        JPanel bar = new JPanel(new WrapLayout(FlowLayout.LEFT, hgap, vgap));
+        bar.addComponentListener(new ComponentAdapter() {
+            @Override
+            public void componentResized(ComponentEvent e) {
+                // 换行后高度变了，父容器需要按新宽度重新分配空间
+                bar.revalidate();
+            }
+        });
+        return bar;
+    }
+
+    /** 会换行的 FlowLayout：折行只影响高度，首选宽度始终按单行计算，避免来回抖动 */
+    private static final class WrapLayout extends FlowLayout {
+        WrapLayout(int align, int hgap, int vgap) {
+            super(align, hgap, vgap);
+        }
+
+        @Override
+        public Dimension preferredLayoutSize(Container target) {
+            return layoutSize(target);
+        }
+
+        private Dimension layoutSize(Container target) {
+            synchronized (target.getTreeLock()) {
+                Insets insets = target.getInsets();
+                int hgap = getHgap();
+                int vgap = getVgap();
+                int rowLimit = availableWidth(target) - insets.left - insets.right - hgap * 2;
+                int singleRow = 0;
+                int rowWidth = 0;
+                int rowHeight = 0;
+                int totalHeight = 0;
+                for (Component child : target.getComponents()) {
+                    if (!child.isVisible()) {
+                        continue;
+                    }
+                    Dimension size = child.getPreferredSize();
+                    singleRow += (singleRow > 0 ? hgap : 0) + size.width;
+                    if (rowWidth > 0 && rowWidth + hgap + size.width > rowLimit) {
+                        totalHeight += (totalHeight > 0 ? vgap : 0) + rowHeight;
+                        rowWidth = 0;
+                        rowHeight = 0;
+                    }
+                    rowWidth += (rowWidth > 0 ? hgap : 0) + size.width;
+                    rowHeight = Math.max(rowHeight, size.height);
+                }
+                if (rowWidth > 0) {
+                    totalHeight += (totalHeight > 0 ? vgap : 0) + rowHeight;
+                }
+                return new Dimension(singleRow + insets.left + insets.right + hgap * 2,
+                        totalHeight + insets.top + insets.bottom + vgap * 2);
+            }
+        }
+
+        /** 已布局时用自身宽度，尚未布局时退回父容器宽度，都拿不到就当作不限宽 */
+        private static int availableWidth(Component target) {
+            int width = target.getWidth();
+            if (width <= 0 && target.getParent() != null) {
+                width = target.getParent().getWidth();
+            }
+            return width > 0 ? width : Integer.MAX_VALUE;
+        }
+
+        @Override
+        public void layoutContainer(Container target) {
+            synchronized (target.getTreeLock()) {
+                Insets insets = target.getInsets();
+                int hgap = getHgap();
+                int vgap = getVgap();
+                int startX = insets.left + hgap;
+                int rightLimit = target.getWidth() - insets.right - hgap;
+                int x = startX;
+                int y = insets.top + vgap;
+                int rowHeight = 0;
+                for (Component child : target.getComponents()) {
+                    if (!child.isVisible()) {
+                        continue;
+                    }
+                    Dimension size = child.getPreferredSize();
+                    if (x > startX && x + size.width > rightLimit) {
+                        x = startX;
+                        y += rowHeight + vgap;
+                        rowHeight = 0;
+                    }
+                    child.setBounds(x, y, size.width, size.height);
+                    x += size.width + hgap;
+                    rowHeight = Math.max(rowHeight, size.height);
+                }
+            }
+        }
+    }
+
     /** 每个方向表格上方提供手动新增/删除/上移下移参数；删除需要先选中并二次确认 */
     private JPanel tablePanel(JTable table, String direction) {
         JButton add = new JButton(I18n.t("Add", "添加"), AllIcons.General.Add);
@@ -873,15 +973,16 @@ final class FieldsPanel extends JPanel {
                     : I18n.t("Delete", "删除"));
         });
         JPanel bar = new JPanel(new BorderLayout());
-        JPanel addBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 2));
+        JPanel addBar = wrapBar(6, 2);
         addBar.add(add);
         addBar.add(up);
         addBar.add(down);
         addBar.add(undo);
         JPanel deleteBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 2));
         deleteBar.add(delete);
-        bar.add(addBar, BorderLayout.WEST);
         bar.add(deleteBar, BorderLayout.EAST);
+        // 放在 CENTER 才能拿到「删除按钮之外的剩余宽度」，窗口变窄时这一排才会折行
+        bar.add(addBar, BorderLayout.CENTER);
         JPanel panel = new JPanel(new BorderLayout());
         panel.add(bar, BorderLayout.NORTH);
         panel.add(new JScrollPane(table), BorderLayout.CENTER);
