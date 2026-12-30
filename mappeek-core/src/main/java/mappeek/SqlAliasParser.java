@@ -20,7 +20,12 @@ final class SqlAliasParser {
     static SqlFields extractAliases(String rawSql) {
         SqlFields out = new SqlFields();
         String sql = stripSqlComments(rawSql).replaceAll("\\s+", " ").trim();
-        int sel = indexOfWord(sql, "select", 0);
+        // 必须是顶层的 SELECT：WITH ... AS (SELECT ...) 里 CTE 内部的 select 在括号内，
+        // 按深度 0 取第一个才能拿到真正的主查询，避免把 CTE 的列当成出参字段
+        int sel = indexOfWordAtDepth0(sql, "select", 0);
+        if (sel < 0) {
+            sel = indexOfWord(sql, "select", 0);
+        }
         if (sel < 0) {
             out.unknown = true;
             out.reason = "未找到 select";

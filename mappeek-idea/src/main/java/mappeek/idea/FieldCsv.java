@@ -12,11 +12,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** mappeek-edit.csv 的读写，列：apiKey,direction,field,type,required,confidence,description,summary,deleted,rootArray,endpoint,endpointEdited */
+/** mappeek-edit.csv 的读写，列：apiKey,direction,field,type,required,confidence,description,summary,deleted,rootArray,endpoint,endpointEdited,in */
 final class FieldCsv {
 
     static final String HEADER =
-            "apiKey,direction,field,type,required,confidence,description,summary,deleted,rootArray,endpoint,endpointEdited";
+            "apiKey,direction,field,type,required,confidence,description,summary,deleted,rootArray,endpoint,endpointEdited,in";
 
     /** 固定列名；表头里出现固定列之外的列时按原顺序保留，避免旧插件保存时丢掉核心新增的列 */
     private static final List<String> KNOWN_COLUMNS = Arrays.asList(HEADER.split(","));
@@ -53,7 +53,7 @@ final class FieldCsv {
                 if (cols.size() < 7) {
                     continue;
                 }
-                String[] row = new String[12 + extraIndexes.size()];
+                String[] row = new String[13 + extraIndexes.size()];
                 row[0] = val(cols, header, hasHeader, "apiKey", 0, "");
                 row[1] = val(cols, header, hasHeader, "direction", 1, "");
                 row[2] = val(cols, header, hasHeader, "field", 2, "");
@@ -66,9 +66,10 @@ final class FieldCsv {
                 row[9] = val(cols, header, hasHeader, "rootArray", 9, "false");
                 row[10] = val(cols, header, hasHeader, "endpoint", 10, "");
                 row[11] = val(cols, header, hasHeader, "endpointEdited", 11, "false");
+                row[12] = val(cols, header, hasHeader, "in", 12, "");
                 for (int j = 0; j < extraIndexes.size(); j++) {
                     int col = extraIndexes.get(j);
-                    row[12 + j] = col >= 0 && col < cols.size() ? cols.get(col) : "";
+                    row[13 + j] = col >= 0 && col < cols.size() ? cols.get(col) : "";
                 }
                 rows.add(row);
             }
@@ -133,7 +134,7 @@ final class FieldCsv {
             sb.append(',').append(quote(name));
         }
         sb.append('\n');
-        int width = 12 + extras.size();
+        int width = 13 + extras.size();
         for (String[] r : rows) {
             sb.append(quote(r[0])).append(',').append(r[1]).append(',')
                     .append(quote(r[2])).append(',').append(quote(r[3])).append(',')
@@ -147,8 +148,9 @@ final class FieldCsv {
                     .append(',')
                     .append(quote(r.length > 10 ? r[10] : ""))
                     .append(',')
-                    .append("true".equalsIgnoreCase(r.length > 11 ? r[11] : "") ? "true" : "false");
-            for (int i = 12; i < width; i++) {
+                    .append("true".equalsIgnoreCase(r.length > 11 ? r[11] : "") ? "true" : "false")
+                    .append(',').append(quote(r.length > 12 ? r[12] : ""));
+            for (int i = 13; i < width; i++) {
                 sb.append(',').append(quote(r.length > i ? r[i] : ""));
             }
             sb.append('\n');

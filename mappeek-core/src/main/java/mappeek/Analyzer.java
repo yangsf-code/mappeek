@@ -1,7 +1,7 @@
 package mappeek;
 
+import com.github.javaparser.JavaParser;
 import com.github.javaparser.ParserConfiguration;
-import com.github.javaparser.StaticJavaParser;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.ImportDeclaration;
 import com.github.javaparser.ast.Node;
@@ -42,11 +42,14 @@ import com.github.javaparser.ast.stmt.BlockStmt;
 import com.github.javaparser.ast.stmt.ExpressionStmt;
 import com.github.javaparser.ast.stmt.ReturnStmt;
 import com.github.javaparser.ast.type.ClassOrInterfaceType;
+import com.github.javaparser.ast.type.Type;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
+import org.xml.sax.InputSource;
 import javax.xml.parsers.DocumentBuilderFactory;
 import java.io.IOException;
+import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -54,6 +57,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -61,6 +65,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -103,6 +108,8 @@ final class Analyzer {
     final Map<String, List<MethodRef>> methodIndex = new HashMap<>();
     /** MyBatis 语句按方法名索引，供 Mapper 接口调用处解析出字段 */
     final Map<String, List<MapperStmt>> mapperIndex = new LinkedHashMap<>();
+    /** 全部 XML 里的 <sql> 片段，注解式 @Select 的 <include> 也复用这份全局索引 */
+    final Map<String, Element> mapperFragments = new LinkedHashMap<>();
     final Map<String, ClassRef> classIndex = new HashMap<>();
     /** 同一个简单类名可能出现在多个包/模块，按引用文件的 import 判定具体类型 */
     final Map<String, List<ClassRef>> classIndexAll = new HashMap<>();
@@ -110,11 +117,24 @@ final class Analyzer {
     final Map<String, String> constByQualified = new HashMap<>();
     final Map<String, String> constDocBySimple = new HashMap<>();
     final Map<String, String> constDocByQualified = new HashMap<>();
-    final Map<Path, List<CommentInfo>> commentsByFile = new HashMap<>();
+    final Map<Path, CommentIndex> commentsByFile = new HashMap<>();
+    /** 方法声明 -> 索引项：接口较多时避免每次按引用逐个比对（原实现是 O(接口数 × 方法数)） */
+    final Map<MethodDeclaration, MethodRef> methodRefsByDecl = new IdentityHashMap<>();
+    /** 实体类 -> 字段名 -> getter：展开字段时避免反复遍历类方法 */
+    final Map<ClassOrInterfaceDeclaration, Map<String, MethodDeclaration>> getterCache =
+            new IdentityHashMap<>();
+    /** 相对路径缓存：字段展开会高频调用 rel() */
+    final Map<Path, String> relCache = new HashMap<>();
+    Path scopePath;
+    boolean scopeIsDirectory;
+    boolean scopeResolved;
     final Set<String> ambiguousConsts = new HashSet<>();
     final Set<String> consumedMethods = new HashSet<>();
     /** 当前接口在调用链里已经嵌套展开过的 Mapper 语句，避免再平铺到响应根 */
     final Set<MapperStmt> apiConsumedMappers = new HashSet<>();
+    /** 因超过调用链深度上限而中断追踪的入参集合（按 Map 实例识别），用于在文档里明确标注 */
+    final Set<Map<String, FieldModel>> depthTruncated =
+            Collections.newSetFromMap(new IdentityHashMap<>());
 
     /** SQL 占位符：#{...} 与 ${...} */
     static final Pattern SQL_REF = Pattern.compile("[#$]\\{([^}]*)}");
@@ -145,17 +165,26 @@ final class Analyzer {
     }
 
     static ParserConfiguration.LanguageLevel resolveLevel(String level) {
+        int requested;
         try {
-            return ParserConfiguration.LanguageLevel.valueOf("JAVA_" + level);
-        } catch (IllegalArgumentException e) {
-            System.out.println("警告: 不支持的语言级别 " + level + "，回退到 17");
+            requested = Integer.parseInt(level == null ? "" : level.trim().replace("1.", ""));
+        } catch (NumberFormatException e) {
+            System.err.println("警告: 无法识别语言级别 " + level + "，回退到 17");
             return ParserConfiguration.LanguageLevel.JAVA_17;
         }
+        // 项目 SDK 可能比 JavaParser 支持的级别新（例如 23/25），逐级回落到最近的支持级别
+        for (int v = requested; v >= 8; v--) {
+            try {
+                return ParserConfiguration.LanguageLevel.valueOf("JAVA_" + v);
+            } catch (IllegalArgumentException ignored) {
+                // 当前 JavaParser 没有该语言级别，继续尝试更低一级
+            }
+        }
+        System.err.println("警告: 不支持的语言级别 " + level + "，回退到 17");
+        return ParserConfiguration.LanguageLevel.JAVA_17;
     }
 
     Report run() throws IOException {
-        StaticJavaParser.getConfiguration()
-                .setLanguageLevel(resolveLevel(args.level));
         collectAndParse();
         indexConstants();
         indexMethods();
@@ -176,6 +205,10 @@ final class Analyzer {
         r.mapOutApis = mapOutApis;
         r.apis = apis;
         r.mappers = mappers;
+        r.endpointConflicts = findEndpointConflicts(apis);
+        for (String conflict : r.endpointConflicts) {
+            diagnostics.add(conflict);
+        }
         r.diagnostics = diagnostics;
         r.distinctFields = (int) apis.stream()
                 .flatMap(a -> a.fields.keySet().stream())
@@ -213,30 +246,74 @@ final class Analyzer {
         files.sort(null);
         resolvedFiles = files.size();
         javaFiles = (int) files.stream().filter(this::inScope).count();
-        for (Path p : files) {
+        parseAll(files);
+    }
+
+    /**
+     * 并行解析：JavaParser 实例不是线程安全的，这里按线程各建一个；
+     * 解析是整次扫描里最耗时的一步，大工程下并行能显著缩短耗时。
+     * 结果按文件顺序回填，保证 units / diagnostics 的顺序与单线程一致。
+     */
+    void parseAll(List<Path> files) {
+        ParserConfiguration.LanguageLevel level = resolveLevel(args.level);
+        ThreadLocal<JavaParser> parsers = ThreadLocal.withInitial(
+                () -> new JavaParser(new ParserConfiguration().setLanguageLevel(level)));
+        Map<Path, CompilationUnit> parsed = new ConcurrentHashMap<>();
+        Map<Path, String> failed = new ConcurrentHashMap<>();
+        files.parallelStream().forEach(p -> {
             try {
-                CompilationUnit cu = StaticJavaParser.parse(p);
+                Optional<CompilationUnit> cu = parsers.get().parse(p).getResult();
+                if (cu.isPresent()) {
+                    parsed.put(p, cu.get());
+                } else {
+                    failed.put(p, "解析结果为空");
+                }
+            } catch (RuntimeException e) {
+                failed.put(p, brief(e));
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError vme) {
+                    // 堆耗尽/栈溢出重试也没用：直接失败，避免带着残缺结果继续输出“成功”
+                    throw vme;
+                }
+                failed.put(p, t.getClass().getSimpleName()
+                        + (t.getMessage() == null ? "" : ": " + t.getMessage()));
+            }
+        });
+        for (Path p : files) {
+            CompilationUnit cu = parsed.get(p);
+            if (cu != null) {
                 units.put(p, cu);
                 collectComments(p, cu);
-            } catch (RuntimeException e) {
+            } else {
                 parseFailures++;
-                diagnostics.add("解析失败: " + rel(p) + " -> " + brief(e));
+                diagnostics.add("解析失败: " + rel(p) + " -> "
+                        + failed.getOrDefault(p, "未知原因"));
             }
         }
     }
 
+    /** 注释按行号建索引：上一行整行注释与同行行尾注释分开存放，取值时不再全量扫描 */
+    static final class CommentIndex {
+        final Map<Integer, CommentInfo> above = new HashMap<>();
+        final Map<Integer, List<CommentInfo>> trailing = new HashMap<>();
+    }
+
     /** 预先收集注释，按行号索引，便于取 put 上方或行尾的说明 */
     void collectComments(Path p, CompilationUnit cu) {
-        List<CommentInfo> list = new ArrayList<>();
+        CommentIndex index = new CommentIndex();
         for (Comment c : cu.getAllContainedComments()) {
             c.getRange().ifPresent(r -> {
                 String text = cleanComment(c.getContent());
-                if (text != null) {
-                    list.add(new CommentInfo(r.begin.line, r.end.line, r.begin.column, text));
+                if (text == null) {
+                    return;
                 }
+                CommentInfo info = new CommentInfo(r.begin.line, r.end.line, r.begin.column, text);
+                // putIfAbsent 与原先“按 AST 顺序取第一条”的行为保持一致
+                index.above.putIfAbsent(info.endLine(), info);
+                index.trailing.computeIfAbsent(info.startLine(), k -> new ArrayList<>()).add(info);
             });
         }
-        commentsByFile.put(p, list);
+        commentsByFile.put(p, index);
     }
 
     static String cleanComment(String raw) {
@@ -256,52 +333,77 @@ final class Analyzer {
 
     /** 取某个位置最近的说明：上一行整行的注释优先，其次是同行行尾注释 */
     String descriptionNear(Path file, int line, int column) {
-        List<CommentInfo> list = commentsByFile.get(file);
-        if (list == null) {
+        CommentIndex index = commentsByFile.get(file);
+        if (index == null) {
             return null;
         }
-        String above = null;
-        String trailing = null;
-        for (CommentInfo c : list) {
-            if (c.endLine() == line - 1 && above == null) {
-                above = c.text();
-            } else if (c.startLine() == line && c.column() > column && trailing == null) {
-                trailing = c.text();
+        CommentInfo above = index.above.get(line - 1);
+        if (above != null) {
+            return above.text();
+        }
+        for (CommentInfo c : index.trailing.getOrDefault(line, List.of())) {
+            if (c.column() > column) {
+                return c.text();
             }
         }
-        return above != null ? above : trailing;
+        return null;
     }
 
     /** 是否落在分析范围内：--src 是目录时按前缀，是文件时要求完全相等 */
     boolean inScope(Path p) {
-        Path scope = args.srcDir.toAbsolutePath().normalize();
-        Path q = p.toAbsolutePath().normalize();
-        if (Files.isDirectory(args.srcDir)) {
-            return q.startsWith(scope);
+        if (!scopeResolved) {
+            scopePath = args.srcDir.toAbsolutePath().normalize();
+            scopeIsDirectory = Files.isDirectory(args.srcDir);
+            scopeResolved = true;
         }
-        return q.equals(scope);
+        Path q = p.toAbsolutePath().normalize();
+        return scopeIsDirectory ? q.startsWith(scopePath) : q.equals(scopePath);
     }
 
-    /** 只处理一个接口时用于过滤，支持 Class#method 与全限定名 */
+    /** 只处理一个接口时用于过滤，支持 Class#method、Class#method(参数类型) 与全限定名 */
     boolean matchesOnly(String apiKey) {
         String only = args.only;
         if (only == null || only.isBlank()) {
             return true;
         }
-        if (apiKey.equals(only)) {
+        String legacy = MapPeek.legacyApiKey(apiKey);
+        if (apiKey.equals(only) || legacy.equals(only)) {
             return true;
         }
         int i = only.indexOf('#');
         if (i < 0) {
-            return apiKey.endsWith("#" + only);
+            return legacy.endsWith("#" + only);
         }
         String cls = only.substring(0, i);
         String method = only.substring(i + 1);
-        return apiKey.equals(cls + "#" + method) || apiKey.endsWith("." + cls + "#" + method);
+        return legacy.equals(cls + "#" + method) || legacy.endsWith("." + cls + "#" + method);
+    }
+
+    /** 参数签名（擦除泛型、保留数组维度），同名重载接口靠它区分 */
+    static String parameterSignature(MethodDeclaration md) {
+        StringBuilder sb = new StringBuilder("(");
+        for (int i = 0; i < md.getParameters().size(); i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append(erasedTypeName(md.getParameter(i).getType()));
+        }
+        return sb.append(')').toString();
+    }
+
+    /** 只取最内层类名与数组维度：泛型不同但擦除后相同的重载在 Java 里本来就不允许 */
+    static String erasedTypeName(Type type) {
+        if (type instanceof ClassOrInterfaceType cls) {
+            return cls.getName().getIdentifier();
+        }
+        return type.asString().replace(" ", "");
     }
 
     void indexConstants() {
         for (Map.Entry<Path, CompilationUnit> e : units.entrySet()) {
+            String pkg = e.getValue().getPackageDeclaration()
+                    .map(p -> p.getNameAsString())
+                    .orElse("");
             for (FieldDeclaration fd : e.getValue().findAll(FieldDeclaration.class)) {
                 boolean inInterface = fd.findAncestor(ClassOrInterfaceDeclaration.class)
                         .map(ClassOrInterfaceDeclaration::isInterface)
@@ -318,14 +420,23 @@ final class Analyzer {
                         continue;
                     }
                     String name = vd.getNameAsString();
-                    constByQualified.put(cls + "." + name, lit.asString());
-                    String prev = constBySimple.putIfAbsent(name, lit.asString());
-                    if (prev != null && !prev.equals(lit.asString())) {
+                    String value = lit.asString();
+                    // 同名常量类散落在多个包时不能后写覆盖：值不同就标记歧义，取值时按未知处理
+                    String shortKey = cls + "." + name;
+                    String prevValue = constByQualified.putIfAbsent(shortKey, value);
+                    if (prevValue != null && !prevValue.equals(value)) {
+                        ambiguousConsts.add(shortKey);
+                    }
+                    String fqnKey = (pkg.isEmpty() ? cls : pkg + "." + cls) + "." + name;
+                    constByQualified.putIfAbsent(fqnKey, value);
+                    String prev = constBySimple.putIfAbsent(name, value);
+                    if (prev != null && !prev.equals(value)) {
                         ambiguousConsts.add(name);
                     }
                     String doc = fd.getJavadocComment().map(c -> cleanComment(c.getContent())).orElse(null);
                     if (doc != null) {
-                        constDocByQualified.put(cls + "." + name, doc);
+                        constDocByQualified.putIfAbsent(shortKey, doc);
+                        constDocByQualified.putIfAbsent(fqnKey, doc);
                         constDocBySimple.putIfAbsent(name, doc);
                     }
                 }
@@ -347,6 +458,7 @@ final class Analyzer {
                     ref.file = e.getKey();
                     ref.className = fqn;
                     methodsByKey.put(ref.key(), ref);
+                    methodRefsByDecl.put(md, ref);
                     String idx = md.getNameAsString() + "#" + md.getParameters().size();
                     methodIndex.computeIfAbsent(idx, k -> new ArrayList<>()).add(ref);
                 }
@@ -377,11 +489,11 @@ final class Analyzer {
             return candidates.get(0);
         }
         if (fromFile == null) {
-            return classIndex.get(simpleName);
+            return null;
         }
         CompilationUnit cu = units.get(fromFile);
         if (cu == null) {
-            return classIndex.get(simpleName);
+            return null;
         }
         Set<String> imports = new LinkedHashSet<>();
         Set<String> wildcardImports = new LinkedHashSet<>();
@@ -412,7 +524,17 @@ final class Analyzer {
         return null;
     }
 
-    /** className 是「包名 + 简单类名」，这里去掉尾部简单类名得到包名 */
+    /**
+     * 拿不到引用文件、无法按 import 判定时的安全解析：简单名唯一才返回实体，
+     * 同名类散落在多个包/模块时返回 null，宁可漏字段也不把别的类字段串进来。
+     */
+    ClassRef uniqueClass(String simpleName) {
+        List<ClassRef> all = classIndexAll.get(simpleName);
+        if (all == null) {
+            return classIndex.get(simpleName);
+        }
+        return all.size() == 1 ? all.get(0) : null;
+    }
     static String packageOfClass(String className, String simpleName) {
         String suffix = "." + simpleName;
         if (className == null) {
@@ -449,7 +571,7 @@ final class Analyzer {
         List<Path> xmls = new ArrayList<>(all);
         xmls.sort(null);
         Map<Path, Document> docs = new LinkedHashMap<>();
-        Map<String, Element> fragments = new LinkedHashMap<>();
+        Map<String, Element> fragments = mapperFragments;
         // resultMap 全局索引：同 id 就近优先，同时登记 namespace.id，支持跨文件引用
         Map<String, List<String>> resultMaps = new LinkedHashMap<>();
         for (Path p : xmls) {
@@ -576,8 +698,21 @@ final class Analyzer {
                     frag = fragments.get(ns + "." + refid);
                 }
                 if (frag != null) {
-                    sb.append(sqlText(frag, fragments, ns, depth + 1, conditions, collections,
-                            loopVars)).append(' ');
+                    String expanded = sqlText(frag, fragments, ns, depth + 1, conditions,
+                            collections, loopVars);
+                    // <include><property name="x" value="y"/></include> 里的 ${x} 需要在
+                    // 展开后替换掉，否则片段里的列清单/表别名会残留成无法解析的表达式
+                    org.w3c.dom.NodeList props = c.getElementsByTagName("property");
+                    for (int p = 0; p < props.getLength(); p++) {
+                        if (props.item(p) instanceof Element prop) {
+                            String name = prop.getAttribute("name");
+                            String value = prop.getAttribute("value");
+                            if (!name.isEmpty()) {
+                                expanded = expanded.replace("${" + name + "}", value);
+                            }
+                        }
+                    }
+                    sb.append(expanded).append(' ');
                 }
                 continue;
             }
@@ -640,6 +775,10 @@ final class Analyzer {
         st.inputRefs.removeIf(ref -> loopVars.contains(rootOf(ref)));
         for (String collection : collections) {
             if (collection.isEmpty() || loopVars.contains(collection)) {
+                continue;
+            }
+            // 嵌套 foreach 的内层集合形如 g.tags，根是外层循环变量，不是入参 key
+            if (loopVars.contains(rootOf(collection))) {
                 continue;
             }
             if (LOOP_COLLECTION_ALIASES.contains(collection)) {
@@ -721,7 +860,7 @@ final class Analyzer {
                 if (ann == null) {
                     continue;
                 }
-                String sql = annotationStringValue(ann);
+                String sql = sqlAnnotationValue(ann);
                 if (sql == null) {
                     continue;
                 }
@@ -729,7 +868,22 @@ final class Analyzer {
                 st.namespace = ref.className;
                 st.id = ref.md.getNameAsString();
                 st.file = rel(ref.file);
-                fillSqlRefs(st, sql);
+                if (sql.trim().toLowerCase(java.util.Locale.ROOT).startsWith("<script")) {
+                    // 注解里的 <script> 是动态 SQL：必须按 XML 展开，否则 foreach 的循环变量
+                    // 会被当成入参 key，<if> 条件字段也会丢失
+                    Document doc = parseXmlText(sql);
+                    if (doc != null) {
+                        // 注解脚本里的 <include refid> 引用 XML 中定义的片段，按全局片段索引展开
+                        sql = fillSqlParams(st, doc.getDocumentElement(),
+                                mapperFragments, st.namespace);
+                    } else {
+                        diagnostics.add("注解 SQL 解析失败: " + ref.className + "#" + st.id
+                                + "（<script> 标签不合法）");
+                        fillSqlRefs(st, sql);
+                    }
+                } else {
+                    fillSqlRefs(st, sql);
+                }
                 if ("Select".equals(annName) && isMapType(ref.md.getTypeAsString())) {
                     SqlAliasParser.SqlFields sf = SqlAliasParser.extractAliases(sql);
                     st.fields = sf.names;
@@ -755,6 +909,58 @@ final class Analyzer {
                 }
                 registerMapper(st);
             }
+        }
+    }
+
+    /**
+     * @Select / @Insert 的取值：支持字符串字面量与字符串数组两种写法，
+     * 数组按行拼接以兼容 @Select({"SELECT ...", "FROM ..."}) 的常见排版。
+     */
+    static String sqlAnnotationValue(AnnotationExpr ann) {
+        Expression value = null;
+        if (ann instanceof SingleMemberAnnotationExpr sm) {
+            value = sm.getMemberValue();
+        } else if (ann instanceof NormalAnnotationExpr na) {
+            for (MemberValuePair pair : na.getPairs()) {
+                if (pair.getNameAsString().equals("value")) {
+                    value = pair.getValue();
+                    break;
+                }
+            }
+        }
+        return stringText(value);
+    }
+
+    static String stringText(Expression e) {
+        if (e instanceof StringLiteralExpr s) {
+            return s.asString();
+        }
+        if (e instanceof ArrayInitializerExpr arr) {
+            StringBuilder sb = new StringBuilder();
+            for (Expression item : arr.getValues()) {
+                String part = stringText(item);
+                if (part == null) {
+                    return null;
+                }
+                sb.append(part).append('\n');
+            }
+            return sb.length() == 0 ? null : sb.toString();
+        }
+        return null;
+    }
+
+    /** 解析注解里的 <script> 片段；禁用 DOCTYPE / 外部实体，避免 XXE */
+    Document parseXmlText(String xml) {
+        try {
+            DocumentBuilderFactory f = DocumentBuilderFactory.newInstance();
+            f.setFeature("http://xml.org/sax/features/external-general-entities", false);
+            f.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+            f.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+            f.setXIncludeAware(false);
+            f.setExpandEntityReferences(false);
+            return f.newDocumentBuilder().parse(new InputSource(new StringReader(xml)));
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -797,85 +1003,258 @@ final class Analyzer {
                 }
                 controllers++;
                 String fqn = pkg.isEmpty() ? cls.getNameAsString() : pkg + "." + cls.getNameAsString();
-                String basePath = classBasePath(cls);
+                List<String> basePaths = classBasePathsInherited(cls, file);
                 for (MethodDeclaration md : cls.getMethods()) {
-                    AnnotationExpr mapping = mappingAnnotation(md);
-                    if (mapping == null) {
-                        continue;
+                    // 单个接口推断异常只影响它自己：记录诊断后继续扫其它接口，避免一个 NPE 让整次扫描失败
+                    try {
+                        scanApiMethod(cls, md, fqn, basePaths, file);
+                    } catch (RuntimeException | StackOverflowError ex) {
+                        diagnostics.add("接口扫描失败: " + rel(file) + "#" + md.getNameAsString()
+                                + " -> " + brief(ex));
                     }
-                    mappingMethods++;
-                    boolean pojoIn = md.getParameters().stream()
-                            .anyMatch(p -> isPojoType(p.getTypeAsString()));
-                    boolean bodyIn = md.getParameters().stream()
-                            .anyMatch(p -> parsedBodyType(md, p) != null);
-                    boolean pojoOut = pojoReturn(md.getTypeAsString()) != null;
-                    boolean listPojoIn = md.getParameters().stream()
-                            .anyMatch(p -> listPojoType(p.getTypeAsString()) != null);
-                    boolean scalarIn = md.getParameters().stream()
-                            .anyMatch(p -> isScalarParam(md, p));
-                    boolean mapIn = md.getParameters().stream()
-                            .anyMatch(p -> containsMapType(p.getTypeAsString()))
-                            || pojoIn || listPojoIn || bodyIn || scalarIn;
-                    boolean mapOut = containsMapType(md.getTypeAsString()) || pojoOut;
-                    if (!mapIn && !mapOut) {
-                        continue;
-                    }
-                    String apiKey = fqn + "#" + md.getNameAsString();
-                    if (!matchesOnly(apiKey)) {
-                        continue;
-                    }
-                    mapApis++;
-                    if (mapIn) {
-                        mapInApis++;
-                    }
-                    if (mapOut) {
-                        mapOutApis++;
-                    }
-
-                    ApiModel api = new ApiModel();
-                    api.key = apiKey;
-                    api.httpMethod = mapping.getNameAsString().replace("Mapping", "").toUpperCase();
-                    // 路径 = 配置文件前缀 + 类级 @RequestMapping + 方法级 Mapping，并解析 ${...} 占位符
-                    api.path = joinPath(endpointPrefix,
-                            resolveValue(joinPath(basePath, methodPath(mapping))));
-                    api.file = rel(file);
-                    api.line = md.getBegin().map(pos -> pos.line).orElse(0);
-                    api.mapIn = mapIn;
-                    api.mapOut = mapOut;
-                    api.role = mapIn && mapOut ? "both" : (mapIn ? "requestBody" : "responseBody");
-                    api.summary = methodSummary(md);
-                    api.description = methodDescription(md);
-                    api.tag = classTag(cls);
-                    api.tagDescription = classTagDescription(cls);
-
-                    consumedMethods.add(methodRefOf(md, file).key());
-                    apiConsumedMappers.clear();
-                    mergeFields(api, extractFields(md, file), api.file, "direct", "put");
-
-                    List<MethodRef> callees = callees(md, file);
-                    for (MethodRef ref : callees) {
-                        consumedMethods.add(ref.key());
-                        if (!shouldMergeCallee(md, ref)) {
-                            continue;
-                        }
-                        mergeFields(api, extractFields(ref.md, ref.file), rel(ref.file),
-                                "via:" + ref.md.getNameAsString(), "put");
-                    }
-
-                    attributeMappers(api, md, callees);
-                    buildDirectionalFields(api, md, file);
-                    expandPojoFields(api, md, file);
-                    apis.add(api);
                 }
             }
         }
     }
 
-    MethodRef methodRefOf(MethodDeclaration md, Path file) {
-        for (MethodRef r : methodsByKey.values()) {
-            if (r.md == md) {
-                return r;
+    /** 推断单个 Controller 方法：没有 Mapping 或既无 Map 入参也无 Map 出参时直接跳过 */
+    void scanApiMethod(ClassOrInterfaceDeclaration cls, MethodDeclaration md,
+                       String fqn, List<String> basePaths, Path file) {
+        AnnotationExpr mapping = mappingAnnotation(md);
+        if (mapping == null) {
+            // Swagger 接口风格：映射注解写在父接口/父类的方法上
+            MethodDeclaration declared = inheritedMappingMethod(md, file);
+            if (declared != null) {
+                mapping = mappingAnnotation(declared);
+                // 参数注解（@RequestParam/@PathVariable 等）同样只写在接口上，按位置补齐
+                inheritParamAnnotations(declared, md);
             }
+        }
+        if (mapping == null) {
+            return;
+        }
+        mappingMethods++;
+        boolean pojoIn = md.getParameters().stream()
+                .anyMatch(p -> isPojoType(p.getTypeAsString()));
+        boolean bodyIn = md.getParameters().stream()
+                .anyMatch(p -> parsedBodyType(md, p) != null);
+        boolean pojoOut = pojoReturn(md.getTypeAsString()) != null;
+        boolean listPojoIn = md.getParameters().stream()
+                .anyMatch(p -> listPojoType(p.getTypeAsString()) != null);
+        boolean scalarIn = md.getParameters().stream()
+                .anyMatch(p -> isScalarParam(md, p));
+        boolean fileIn = md.getParameters().stream()
+                .anyMatch(p -> isFileType(p.getTypeAsString()));
+        // 直接读 HttpServletRequest 的老写法也算有入参
+        boolean servletIn = md.getParameters().stream()
+                .anyMatch(p -> isServletRequestType(p.getTypeAsString()));
+        boolean mapIn = md.getParameters().stream()
+                .anyMatch(p -> containsMapType(p.getTypeAsString()))
+                || pojoIn || listPojoIn || bodyIn || scalarIn || fileIn || servletIn;
+        boolean mapOut = containsMapType(md.getTypeAsString()) || pojoOut;
+        if (!mapIn && !mapOut) {
+            return;
+        }
+        // 参数签名进 key：同名重载是合法的 Spring 写法，只用 Class#method 会让
+        // CSV、人工说明与 OpenAPI schema 在重载接口之间互相串味
+        String apiKey = fqn + "#" + md.getNameAsString() + parameterSignature(md);
+        if (!matchesOnly(apiKey)) {
+            return;
+        }
+        mapApis++;
+        if (mapIn) {
+            mapInApis++;
+        }
+        if (mapOut) {
+            mapOutApis++;
+        }
+
+        ApiModel api = new ApiModel();
+        api.key = apiKey;
+        api.httpMethods = httpMethodsOf(mapping);
+        api.httpMethod = api.httpMethods.get(0);
+        api.mappingConditions = mappingConditions(mapping);
+        // 路径 = 配置文件前缀 + 类级 @RequestMapping + 方法级 Mapping，并解析 ${...} 占位符；
+        // 类级与方法级的数组写法按笛卡尔积展开，全部保留，不能只取第一个
+        LinkedHashSet<String> resolvedPaths = new LinkedHashSet<>();
+        for (String base : basePaths) {
+            for (String sub : pathsOf(mapping)) {
+                resolvedPaths.add(joinPath(endpointPrefix, resolveValue(joinPath(base, sub))));
+            }
+        }
+        List<String> pathList = new ArrayList<>(resolvedPaths);
+        if (pathList.isEmpty()) {
+            pathList.add("/");
+        }
+        api.path = pathList.get(0);
+        api.extraPaths.addAll(pathList.subList(1, pathList.size()));
+        api.file = rel(file);
+        api.line = md.getBegin().map(pos -> pos.line).orElse(0);
+        api.mapIn = mapIn;
+        api.mapOut = mapOut;
+        api.role = mapIn && mapOut ? "both" : (mapIn ? "requestBody" : "responseBody");
+        api.summary = methodSummary(md);
+        api.description = methodDescription(md);
+        api.tag = classTag(cls);
+        api.tagDescription = classTagDescription(cls);
+
+        consumedMethods.add(methodRefOf(md, file).key());
+        apiConsumedMappers.clear();
+        mergeFields(api, extractFields(md, file), api.file, "direct", "put");
+
+        List<MethodRef> callees = callees(md, file);
+        for (MethodRef ref : callees) {
+            consumedMethods.add(ref.key());
+            if (!shouldMergeCallee(md, ref)) {
+                continue;
+            }
+            mergeFields(api, extractFields(ref.md, ref.file), rel(ref.file),
+                    "via:" + ref.md.getNameAsString(), "put");
+        }
+
+        attributeMappers(api, md, callees);
+        buildDirectionalFields(api, md, file);
+        expandPojoFields(api, md, file);
+        apis.add(api);
+    }
+
+    /**
+     * 方法级 Mapping 注解对应的 HTTP 方法列表。
+     * @RequestMapping 未写 method 按 GET 处理；写了多个时全部保留，导出阶段逐个生成 operation。
+     */
+    static List<String> httpMethodsOf(AnnotationExpr mapping) {
+        String name = mapping.getNameAsString();
+        if (!name.equals("RequestMapping")) {
+            return List.of(name.replace("Mapping", "").toUpperCase(java.util.Locale.ROOT));
+        }
+        List<String> methods = requestMappingMethods(mapping);
+        return methods.isEmpty() ? List.of("GET") : methods;
+    }
+
+    /** @RequestMapping(method = RequestMethod.POST) / @RequestMapping(method = {GET, POST}) */
+    static List<String> requestMappingMethods(AnnotationExpr annotation) {
+        List<String> out = new ArrayList<>();
+        if (!(annotation instanceof NormalAnnotationExpr normal)) {
+            return out;
+        }
+        for (MemberValuePair pair : normal.getPairs()) {
+            if (!pair.getNameAsString().equals("method")) {
+                continue;
+            }
+            List<Expression> values = pair.getValue() instanceof ArrayInitializerExpr array
+                    ? array.getValues() : List.of(pair.getValue());
+            for (Expression value : values) {
+                String text = value.toString();
+                int dot = text.lastIndexOf('.');
+                String token = (dot >= 0 ? text.substring(dot + 1) : text).trim()
+                        .toUpperCase(java.util.Locale.ROOT);
+                if (MapPeek.HTTP_METHODS.contains(token) && !out.contains(token)) {
+                    out.add(token);
+                }
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 同一路径 + 同一 HTTP 方法被多个接口声明时，OpenAPI 导出会互相覆盖，这里提前给出诊断。
+     * 路径中的变量名与正则约束会先归一化（/user/{id} 与 /user/{userId} 视为同一路径），
+     * 并用 params/headers/consumes/produces 区分 Spring 中可共存的映射。
+     */
+    static List<String> findEndpointConflicts(List<ApiModel> apis) {
+        Map<String, List<ApiModel>> byEndpoint = new LinkedHashMap<>();
+        for (ApiModel api : apis) {
+            for (String declaredPath : api.allPaths()) {
+                String path = normalizedEndpointPath(declaredPath);
+                for (String method : api.effectiveHttpMethods()) {
+                    byEndpoint.computeIfAbsent(method + " " + path, k -> new ArrayList<>()).add(api);
+                }
+            }
+        }
+        List<String> conflicts = new ArrayList<>();
+        for (Map.Entry<String, List<ApiModel>> entry : byEndpoint.entrySet()) {
+            List<ApiModel> group = entry.getValue();
+            if (group.size() < 2) {
+                continue;
+            }
+            String firstConditions = group.get(0).mappingConditions;
+            boolean sameConditions = firstConditions.equals(group.get(1).mappingConditions);
+            for (int i = 2; sameConditions && i < group.size(); i++) {
+                sameConditions = firstConditions.equals(group.get(i).mappingConditions);
+            }
+            List<String> owners = new ArrayList<>();
+            for (ApiModel api : group) {
+                StringBuilder owner = new StringBuilder(api.key)
+                        .append(" (").append(api.file).append(':').append(api.line).append(')');
+                if (!api.mappingConditions.isEmpty()) {
+                    owner.append(" [").append(api.mappingConditions).append(']');
+                }
+                owners.add(owner.toString());
+            }
+            String type = sameConditions ? "冲突" : "条件重叠";
+            conflicts.add("[" + type + "] " + entry.getKey() + " -> "
+                    + String.join(" / ", owners));
+        }
+        return conflicts;
+    }
+
+    /** 归一化端点路径：去掉变量名与正则约束，/user/{id:\\d+} 与 /user/{userId} 都变成 /user/{} */
+    static String normalizedEndpointPath(String path) {
+        return path == null ? "" : path.replaceAll("\\{[^}]*}", "{}");
+    }
+
+    /** 收集 Mapping 上会影响路由匹配的条件，作为冲突判定的附加键 */
+    static String mappingConditions(AnnotationExpr mapping) {
+        StringBuilder out = new StringBuilder();
+        appendAnnotationValues(out, "params", annotationStringValues(mapping, "params"));
+        appendAnnotationValues(out, "headers", annotationStringValues(mapping, "headers"));
+        appendAnnotationValues(out, "consumes", annotationStringValues(mapping, "consumes"));
+        appendAnnotationValues(out, "produces", annotationStringValues(mapping, "produces"));
+        return out.toString();
+    }
+
+    static void appendAnnotationValues(StringBuilder out, String name, List<String> values) {
+        if (values.isEmpty()) {
+            return;
+        }
+        if (out.length() > 0) {
+            out.append(';');
+        }
+        out.append(name).append('=').append(String.join(",", values));
+    }
+
+    /** 读取注解属性中的字符串值（支持单值与数组），并排序保证不同接口间可直接比较 */
+    static List<String> annotationStringValues(AnnotationExpr annotation, String attribute) {
+        List<String> values = new ArrayList<>();
+        if (!(annotation instanceof NormalAnnotationExpr normal)) {
+            return values;
+        }
+        for (MemberValuePair pair : normal.getPairs()) {
+            if (!attribute.equals(pair.getNameAsString())) {
+                continue;
+            }
+            Expression value = pair.getValue();
+            List<Expression> items = value instanceof ArrayInitializerExpr array
+                    ? array.getValues() : List.of(value);
+            for (Expression item : items) {
+                String text = item.toString();
+                if (text.length() >= 2 && text.startsWith("\"") && text.endsWith("\"")) {
+                    text = text.substring(1, text.length() - 1);
+                }
+                text = text.trim();
+                if (!text.isEmpty()) {
+                    values.add(text);
+                }
+            }
+        }
+        Collections.sort(values);
+        return values;
+    }
+
+    MethodRef methodRefOf(MethodDeclaration md, Path file) {
+        MethodRef indexed = methodRefsByDecl.get(md);
+        if (indexed != null) {
+            return indexed;
         }
         MethodRef r = new MethodRef();
         r.md = md;
@@ -1052,6 +1431,9 @@ final class Analyzer {
                         new HashSet<>(), 0);
             }
             collectScalarParams(md, file, api.requestFields);
+            collectFileParams(md, file, api.requestFields);
+            // req.getParameter / req.getHeader 这类直接读 ServletRequest 的老写法
+            collectRequestReads(md, file, api.requestFields);
             if (open) {
                 // forEach / keySet 这类动态读取无法枚举 key，按开放对象输出
                 FieldModel wildcard = api.requestFields.get("*");
@@ -1078,6 +1460,9 @@ final class Analyzer {
                 api.notes.add("服务端补全的 key 未列入入参: "
                         + String.join(", ", shown.subList(0, limit)) + suffix);
             }
+            if (depthTruncated.contains(api.requestFields)) {
+                api.notes.add("调用链超过 4 层，更深层的入参字段未追踪，请人工核对");
+            }
         }
     }
 
@@ -1088,7 +1473,14 @@ final class Analyzer {
     boolean traceMapInputs(MethodDeclaration md, Path file, Set<String> boundVars,
                            Map<String, FieldModel> out, Set<String> synthesized,
                            Set<String> visited, int depth) {
-        if (depth > 4 || boundVars.isEmpty() || md.getBody().isEmpty()) {
+        if (depth > 4) {
+            // 记录被深度截断的接口：导出时提示“更深处字段未追踪”，避免被误认为字段已全
+            if (!boundVars.isEmpty()) {
+                depthTruncated.add(out);
+            }
+            return false;
+        }
+        if (boundVars.isEmpty() || md.getBody().isEmpty()) {
             return false;
         }
         TreeSet<String> sorted = new TreeSet<>(boundVars);
@@ -1159,7 +1551,7 @@ final class Analyzer {
      */
     void traceMapConstructor(ObjectCreationExpr oce, Path file, Set<String> bound,
                              Map<String, FieldModel> out, Set<String> synthesized) {
-        ClassRef ref = classIndex.get(simpleType(oce.getTypeAsString()));
+        ClassRef ref = resolveClass(simpleType(oce.getTypeAsString()), file);
         if (ref == null || ref.cls == null) {
             return;
         }
@@ -1390,7 +1782,7 @@ final class Analyzer {
             ClassOrInterfaceDeclaration parent = null;
             for (ClassOrInterfaceType t : owner.getExtendedTypes()) {
                 baseMapperType(t, types);
-                ClassRef cr = classIndex.get(simpleType(t.getNameAsString()));
+                ClassRef cr = uniqueClass(simpleType(t.getNameAsString()));
                 if (cr != null && cr.cls != null) {
                     parent = cr.cls;
                     break;
@@ -1583,10 +1975,56 @@ final class Analyzer {
             "boolean", "Boolean",
             "LocalDate", "Date", "LocalDateTime", "Instant", "Timestamp", "ZonedDateTime");
 
-    /** 接口直接接收的简单标量参数，例如 getId(String idCode) */
+    /**
+     * 文件上传参数的类型判断：Spring 的 MultipartFile 以及 Servlet 的 Part。
+     * 数组 / List 包装由调用方再判断，这里只认类型名。
+     */
+    static boolean isFileType(String type) {
+        if (type == null) {
+            return false;
+        }
+        return type.contains("MultipartFile") || "Part".equals(simpleType(type));
+    }
+
+    /**
+     * 文件参数按 multipart 表单字段收集：单个文件 in=file，多个文件写成 name[]，
+     * 导出时由 Exporters 汇总成 multipart/form-data。
+     */
+    void collectFileParams(MethodDeclaration md, Path file, Map<String, FieldModel> out) {
+        for (Parameter p : md.getParameters()) {
+            String type = p.getTypeAsString();
+            if (!isFileType(type)) {
+                continue;
+            }
+            String name = paramName(p);
+            if (name.isEmpty() || out.containsKey(name)) {
+                continue;
+            }
+            boolean array = type.endsWith("[]") || isListType(type);
+            int line = lineOf(p);
+            FieldModel f = new FieldModel();
+            f.name = array ? name + "[]" : name;
+            f.type = "string";
+            f.format = "binary";
+            f.description = descriptionNear(file, line,
+                    p.getBegin().map(pos -> pos.column).orElse(0));
+            f.confidence = "high";
+            f.required = false;
+            f.origin = "param";
+            f.paramIn = "file";
+            f.file = rel(file);
+            f.line = line;
+            f.via = "param";
+            out.put(f.name, f);
+        }
+    }
+
+    /**
+     * 接口直接接收的简单标量参数，例如 getId(String idCode)。
+     * @RequestHeader / @CookieValue 也按标量收集，具体来源在 collectScalarParams 里标注。
+     */
     boolean isScalarParam(MethodDeclaration md, Parameter p) {
-        if (hasAnnotation(p, "RequestBody") || hasAnnotation(p, "RequestHeader")
-                || hasAnnotation(p, "CookieValue") || parsedBodyType(md, p) != null) {
+        if (hasAnnotation(p, "RequestBody") || parsedBodyType(md, p) != null) {
             return false;
         }
         return SCALAR_PARAM_TYPES.contains(simpleType(p.getTypeAsString()));
@@ -1613,16 +2051,22 @@ final class Analyzer {
             }
             TypeInfo info = fromJavaType(p.getTypeAsString(), "high");
             int line = p.getBegin().map(pos -> pos.line).orElse(0);
-            String doc = descriptionNear(file, line, p.getBegin().map(pos -> pos.column).orElse(0));
+            // 说明优先取 springdoc 的 @Parameter(description)，其次才是行尾/字段注释
+            String swaggerDoc = annotationNamedValue(annotationIn(p.getAnnotations(), "Parameter"), "description");
+            String doc = swaggerDoc != null && !swaggerDoc.isBlank() ? swaggerDoc
+                    : descriptionNear(file, line, p.getBegin().map(pos -> pos.column).orElse(0));
             FieldModel f = new FieldModel();
             f.name = name;
             f.type = info.type();
             f.format = info.format();
             f.description = doc;
             f.confidence = "high";
-            f.required = hasAnnotation(p, "NotNull") || hasAnnotation(p, "NotBlank")
-                    || hasAnnotation(p, "NotEmpty");
+            f.required = scalarRequired(p);
             f.origin = "param";
+            // 显式来源：路径变量、请求头、Cookie 各自独立，其余标量参数在 Spring 里走 query/form
+            f.paramIn = hasAnnotation(p, "PathVariable") ? "path"
+                    : hasAnnotation(p, "RequestHeader") ? "header"
+                    : hasAnnotation(p, "CookieValue") ? "cookie" : "query";
             f.file = rel(file);
             f.line = line;
             f.via = "param";
@@ -1630,12 +2074,109 @@ final class Analyzer {
         }
     }
 
-    /** 优先使用 @RequestParam("x") / @PathVariable("x") 里的名字 */
+    /**
+     * 标量参数是否必填：@PathVariable 等注解默认 required=true，
+     * 显式 required=false 或给了 defaultValue 才算可选；最后回落到校验注解。
+     */
+    static boolean scalarRequired(Parameter p) {
+        AnnotationExpr swagger = annotationIn(p.getAnnotations(), "Parameter");
+        if (annotationBoolean(swagger, "required")
+                || "REQUIRED".equals(annotationToken(swagger, "requiredMode"))) {
+            return true;
+        }
+        for (String ann : new String[]{"PathVariable", "RequestParam", "RequestHeader", "CookieValue"}) {
+            AnnotationExpr a = annotationIn(p.getAnnotations(), ann);
+            if (a == null) {
+                continue;
+            }
+            if (annotationHasMember(a, "required")) {
+                return annotationBoolean(a, "required");
+            }
+            if (annotationHasMember(a, "defaultValue")) {
+                return false;
+            }
+            return true;
+        }
+        return hasAnnotation(p, "NotNull") || hasAnnotation(p, "NotBlank")
+                || hasAnnotation(p, "NotEmpty");
+    }
+
+    /** 注解是否显式写了某个成员（用于区分「没写」与「写成 false」） */
+    static boolean annotationHasMember(AnnotationExpr a, String name) {
+        if (a instanceof NormalAnnotationExpr na) {
+            for (MemberValuePair pair : na.getPairs()) {
+                if (pair.getNameAsString().equals(name)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 是否 ServletRequest 形参（老项目常用 request.getParameter 直接取参） */
+    static boolean isServletRequestType(String type) {
+        String t = simpleType(type);
+        return t.equals("HttpServletRequest") || t.equals("ServletRequest");
+    }
+
+    /**
+     * 收集 request.getParameter("x") / request.getHeader("x") 读到的参数：
+     * 前者按 query，后者按 header，避免这类老写法导出成空入参。
+     */
+    void collectRequestReads(MethodDeclaration md, Path file, Map<String, FieldModel> out) {
+        if (md.getBody().isEmpty()) {
+            return;
+        }
+        List<String> names = new ArrayList<>();
+        for (Parameter p : md.getParameters()) {
+            if (isServletRequestType(p.getTypeAsString())) {
+                names.add(p.getNameAsString());
+            }
+        }
+        if (names.isEmpty()) {
+            return;
+        }
+        for (MethodCallExpr mc : md.getBody().get().findAll(MethodCallExpr.class)) {
+            String scope = mc.getScope()
+                    .map(expr -> expr instanceof NameExpr ne ? ne.getNameAsString() : null)
+                    .orElse(null);
+            if (scope == null || !names.contains(scope) || mc.getArguments().size() != 1) {
+                continue;
+            }
+            String name = mc.getNameAsString();
+            String in;
+            if (name.equals("getParameter") || name.equals("getParameterValues")) {
+                in = "query";
+            } else if (name.equals("getHeader")) {
+                in = "header";
+            } else {
+                continue;
+            }
+            KeyInfo info = keyInfo(mc.getArgument(0));
+            if (info == null || out.containsKey(info.key())) {
+                continue;
+            }
+            FieldModel f = new FieldModel();
+            f.name = info.key();
+            f.type = "string";
+            f.required = false;
+            f.confidence = "medium";
+            f.origin = "read";
+            f.paramIn = in;
+            f.file = rel(file);
+            f.line = lineOf(mc);
+            f.via = "read";
+            out.put(f.name, f);
+        }
+    }
+
+    /** 优先使用 @RequestParam("x") / @PathVariable("x") / @RequestPart("x") 里的名字 */
     static String paramName(Parameter p) {
         for (AnnotationExpr a : p.getAnnotations()) {
             String id = a.getName().getIdentifier();
             if (!id.equals("RequestParam") && !id.equals("PathVariable")
-                    && !id.equals("RequestHeader") && !id.equals("CookieValue")) {
+                    && !id.equals("RequestHeader") && !id.equals("CookieValue")
+                    && !id.equals("RequestPart")) {
                 continue;
             }
             String v = annotationStringValue(a);
@@ -1667,16 +2208,25 @@ final class Analyzer {
     /** 构造器等无 MethodDeclaration 的方法体，复用同一套 key 读取识别 */
     void collectReadKeys(BlockStmt body, Path file, Set<String> paramNames,
                          Map<String, FieldModel> out) {
+        // 局部 Map 变量来自 params.get("user") 时（常见强转写法），后续 user.get("phone")
+        // 应记为 user.phone，否则嵌套对象里的字段会全部丢失
+        Map<String, String> aliases = mapAliases(body, paramNames);
         for (MethodCallExpr mc : body.findAll(MethodCallExpr.class)) {
             String name = mc.getNameAsString();
             String scope = mc.getScope()
                     .map(expr -> expr instanceof NameExpr ne ? ne.getNameAsString() : null)
                     .orElse(null);
             Expression keyExpr = null;
+            String prefix = null;
             if (scope != null && paramNames.contains(scope) && !mc.getArguments().isEmpty()
                     && (name.equals("get") || name.equals("getOrDefault")
                     || name.equals("containsKey") || name.equals("remove"))) {
                 keyExpr = mc.getArgument(0);
+            } else if (scope != null && aliases.containsKey(scope) && !mc.getArguments().isEmpty()
+                    && (name.equals("get") || name.equals("getOrDefault")
+                    || name.equals("containsKey") || name.equals("remove"))) {
+                keyExpr = mc.getArgument(0);
+                prefix = aliases.get(scope);
             } else if (scope != null && scope.endsWith("MapUtils") && mc.getArguments().size() >= 2
                     && name.startsWith("get")) {
                 // MapUtils.getString(map, "x") 这类工具类取值
@@ -1689,14 +2239,16 @@ final class Analyzer {
                 continue;
             }
             KeyInfo info = keyInfo(keyExpr);
-            if (info == null || out.containsKey(info.key())) {
+            String fullKey = info == null ? null
+                    : (prefix == null ? info.key() : prefix + "." + info.key());
+            if (info == null || out.containsKey(fullKey)) {
                 continue;
             }
             int line = lineOf(mc);
             String doc = descriptionNear(file, line, mc.getBegin().map(p -> p.column).orElse(0));
             TypeInfo cast = castTypeOf(mc);
             FieldModel f = new FieldModel();
-            f.name = info.key();
+            f.name = fullKey;
             f.type = cast == null ? "string" : cast.type();
             f.format = cast == null ? null : cast.format();
             f.description = doc != null ? doc : info.doc();
@@ -1707,6 +2259,38 @@ final class Analyzer {
             f.via = "read";
             out.put(f.name, f);
         }
+    }
+
+    /** Map 形参的局部别名：Map u = (Map) params.get("user") -> u 对应前缀 user */
+    Map<String, String> mapAliases(BlockStmt body, Set<String> paramNames) {
+        Map<String, String> aliases = new HashMap<>();
+        for (VariableDeclarator vd : body.findAll(VariableDeclarator.class)) {
+            if (vd.getInitializer().isEmpty() || !isMapType(vd.getTypeAsString())) {
+                continue;
+            }
+            Expression init = vd.getInitializer().get();
+            if (init instanceof CastExpr ce) {
+                init = ce.getExpression();
+            }
+            if (!(init instanceof MethodCallExpr call) || call.getArguments().isEmpty()) {
+                continue;
+            }
+            String callName = call.getNameAsString();
+            if (!callName.equals("get") && !callName.equals("getOrDefault")) {
+                continue;
+            }
+            String callScope = call.getScope()
+                    .map(expr -> expr instanceof NameExpr ne ? ne.getNameAsString() : null)
+                    .orElse(null);
+            if (callScope == null || !paramNames.contains(callScope)) {
+                continue;
+            }
+            KeyInfo info = keyInfo(call.getArgument(0));
+            if (info != null) {
+                aliases.put(vd.getNameAsString(), info.key());
+            }
+        }
+        return aliases;
     }
 
     /** (Integer) params.get("x") 这类强转能给出入参类型 */
@@ -1734,7 +2318,7 @@ final class Analyzer {
         if (isMapType(type)) {
             return true;
         }
-        ClassRef ref = classIndex.get(simpleType(stripWildcard(type)));
+        ClassRef ref = uniqueClass(simpleType(stripWildcard(type)));
         return ref != null && ref.cls != null && isMapSubclass(ref.cls, new HashSet<>());
     }
 
@@ -1749,7 +2333,7 @@ final class Analyzer {
             if (isMapType(name)) {
                 return true;
             }
-            ClassRef ref = classIndex.get(simpleType(name));
+            ClassRef ref = uniqueClass(simpleType(name));
             if (ref != null && isMapSubclass(ref.cls, seen)) {
                 return true;
             }
@@ -1931,14 +2515,21 @@ final class Analyzer {
     void expandPojoFields(ApiModel api, MethodDeclaration md, Path file) {
         for (Parameter p : md.getParameters()) {
             String type = p.getTypeAsString();
+            // 文件参数已在 collectFileParams 里按 multipart 处理，不能再当 DTO / List 展开
+            if (isFileType(type)) {
+                continue;
+            }
             String listPojo = listPojoType(type);
+            // @RequestPart 标注的 DTO 是 multipart 表单里的一个 JSON part，来源标成 form，
+            // 这样即使没有文件字段，请求体也会按 multipart/form-data 导出
+            String partIn = hasAnnotation(p, "RequestPart") ? "form" : null;
             if (listPojo != null) {
                 api.requestArrayDepth = Math.max(api.requestArrayDepth, listDepth(type));
                 if (!"Map".equals(listPojo)) {
                     Map<String, FieldVal> vals = new LinkedHashMap<>();
                     expandObject(listPojo, "", vals, 0, new HashMap<>(),
                             bindTypeVars(listElementType(type)), file);
-                    mergePojo(api.requestFields, vals, file, "param");
+                    mergePojo(api.requestFields, vals, file, "param", partIn);
                 } else {
                     String inner = listElementType(type);
                     if (inner != null) {
@@ -1958,7 +2549,7 @@ final class Analyzer {
             Map<String, FieldVal> vals = new LinkedHashMap<>();
             expandObject(simpleType(pojoParam), "", vals, 0, new HashMap<>(),
                     bindTypeVars(pojoParam), file);
-            mergePojo(api.requestFields, vals, file, "param");
+            mergePojo(api.requestFields, vals, file, "param", partIn);
         }
         String returnType = md.getTypeAsString();
         if (isListType(returnType)) {
@@ -2040,6 +2631,11 @@ final class Analyzer {
     }
 
     void mergePojo(Map<String, FieldModel> out, Map<String, FieldVal> vals, Path file, String via) {
+        mergePojo(out, vals, file, via, null);
+    }
+
+    void mergePojo(Map<String, FieldModel> out, Map<String, FieldVal> vals, Path file, String via,
+                   String in) {
         for (Map.Entry<String, FieldVal> e : vals.entrySet()) {
             String name = e.getKey().startsWith(".") ? e.getKey().substring(1) : e.getKey();
             if (name.isEmpty() || out.containsKey(name)) {
@@ -2054,6 +2650,7 @@ final class Analyzer {
             f.description = v.description;
             f.confidence = v.confidence;
             f.required = v.required;
+            f.paramIn = in;
             f.file = v.file == null ? rel(file) : v.file;
             f.line = v.line;
             f.via = via;
@@ -2157,7 +2754,7 @@ final class Analyzer {
             registerClassFields(owner, ctx);
             ClassOrInterfaceDeclaration parent = null;
             for (ClassOrInterfaceType t : owner.getExtendedTypes()) {
-                ClassRef cr = classIndex.get(simpleType(t.getNameAsString()));
+                ClassRef cr = uniqueClass(simpleType(t.getNameAsString()));
                 if (cr != null && cr.cls != null) {
                     parent = cr.cls;
                     break;
@@ -2529,7 +3126,7 @@ final class Analyzer {
             return null;
         }
         String wrapper = simpleType(mdOpt.get().getTypeAsString());
-        ClassRef ref = classIndex.get(wrapper);
+        ClassRef ref = uniqueClass(wrapper);
         if (ref == null || ref.cls == null) {
             return null;
         }
@@ -2563,11 +3160,52 @@ final class Analyzer {
             return false;
         }
         for (String p : params) {
-            if (type.matches(".*\\b" + Pattern.quote(p) + "\\b.*")) {
+            // 用按单词边界扫描代替每次编译正则，这里会按字段数量级反复调用
+            if (indexOfWord(type, p, 0) >= 0) {
                 return true;
             }
         }
         return false;
+    }
+
+    /** 按标识符边界查找单词，等价于 \bword\b，但不编译正则 */
+    static int indexOfWord(String text, String word, int from) {
+        if (text == null || word == null || word.isEmpty()) {
+            return -1;
+        }
+        for (int i = from; ; ) {
+            i = text.indexOf(word, i);
+            if (i < 0) {
+                return -1;
+            }
+            boolean left = i == 0 || !SqlAliasParser.isWordChar(text.charAt(i - 1));
+            int end = i + word.length();
+            boolean right = end >= text.length() || !SqlAliasParser.isWordChar(text.charAt(end));
+            if (left && right) {
+                return i;
+            }
+            i++;
+        }
+    }
+
+    /** 按标识符边界替换单词，等价于 replaceAll("\\bword\\b")，但不编译正则 */
+    static String replaceWord(String text, String word, String replacement) {
+        if (text == null || word == null || word.isEmpty()) {
+            return text;
+        }
+        int hit = indexOfWord(text, word, 0);
+        if (hit < 0) {
+            return text;
+        }
+        StringBuilder sb = new StringBuilder(text.length() + 8);
+        int from = 0;
+        while (hit >= 0) {
+            sb.append(text, from, hit).append(replacement);
+            from = hit + word.length();
+            hit = indexOfWord(text, word, from);
+        }
+        sb.append(text, from, text.length());
+        return sb.toString();
     }
 
     static final class CallShape {
@@ -2645,7 +3283,7 @@ final class Analyzer {
         if (!seen.add(clsSimple)) {
             return false;
         }
-        ClassRef cr = classIndex.get(clsSimple);
+        ClassRef cr = uniqueClass(clsSimple);
         if (cr == null || cr.cls == null) {
             return false;
         }
@@ -2796,8 +3434,6 @@ final class Analyzer {
             out.putIfAbsent(f, new FieldVal(0, "wrapper", "integer", null, null, "medium"));
         }
     }
-
-    /** 去掉泛型与包名，得到裸类型名 */
 
     /** 按方法名 + 接收者 namespace 定位语句；接收者明确却不是 Mapper 时不套用 SQL */
     MapperStmt findMapperStmt(MethodCallExpr mc, Map<String, String> varTypes) {
@@ -2994,6 +3630,11 @@ final class Analyzer {
             if (allBodies.size() == 1) {
                 bodies = allBodies;
             }
+        }
+        // 接收者类型缺失时，同名同参的方法散落在不同类里，合并等于把别的类字段并进当前接口（误报）；
+        // 只有接收者类型明确（同一接口的多个实现）才允许合并，其余情况必须有唯一实现
+        if (receiver.isEmpty() && bodies.size() != 1) {
+            return null;
         }
         if (bodies.isEmpty()) {
             return null;
@@ -3221,7 +3862,6 @@ final class Analyzer {
         return false;
     }
 
-    /** List 值的元素字段；null 表示不是 List 表达式 */
     /** 只有真正的 List 变量 / List.of 才按数组处理，避免把 new DTO() 误判成数组元素 */
     boolean isListExpression(Expression val, ExtractCtx ctx) {
         if (val == null) {
@@ -3348,7 +3988,7 @@ final class Analyzer {
      * 参数名与字段名一致时直接绑定；不一致时按“唯一 List 字段 + 唯一 List 实参”兜底。
      */
     void recordCtorArgs(String var, String simple, ObjectCreationExpr oce, ExtractCtx ctx) {
-        ClassRef ref = classIndex.get(simple);
+        ClassRef ref = resolveClass(simple, ctx.file);
         if (ref == null || ref.cls == null) {
             return;
         }
@@ -3609,9 +4249,9 @@ final class Analyzer {
                 if (fd.isStatic() || annotationIn(fd.getAnnotations(), "JsonIgnore") != null) {
                     continue;
                 }
-                MethodDeclaration getter = fd.getVariables().isEmpty()
-                        ? null : getterOf(ref.cls, fd.getVariables().get(0).getNameAsString());
                 for (VariableDeclarator vd : fd.getVariables()) {
+                    // getter 按每个变量单独取：private String a, b; 这种多变量声明不能只看第一个
+                    MethodDeclaration getter = getterOf(ref.cls, vd.getNameAsString());
                     List<AnnotationExpr> anns = mergedAnnotations(fd, getter);
                     String fieldName = aliasFrom(anns, vd.getNameAsString());
                     String fieldType = resolveTypeVariable(stripWildcard(vd.getTypeAsString()), typeVars);
@@ -3787,19 +4427,28 @@ final class Analyzer {
         return anns;
     }
 
-    static MethodDeclaration getterOf(ClassOrInterfaceDeclaration cls, String field) {
-        if (field.isEmpty()) {
+    /** 字段对应的 getter，结果按类缓存：展开字段时同一实体会被反复读取 */
+    MethodDeclaration getterOf(ClassOrInterfaceDeclaration cls, String field) {
+        if (field == null || field.isEmpty()) {
             return null;
         }
+        Map<String, MethodDeclaration> cache =
+                getterCache.computeIfAbsent(cls, k -> new HashMap<>());
+        if (cache.containsKey(field)) {
+            return cache.get(field);
+        }
         String cap = Character.toUpperCase(field.charAt(0)) + field.substring(1);
+        MethodDeclaration found = null;
         for (MethodDeclaration m : cls.getMethods()) {
             if (m.getParameters().isEmpty()
                     && (m.getNameAsString().equals("get" + cap)
                     || m.getNameAsString().equals("is" + cap))) {
-                return m;
+                found = m;
+                break;
             }
         }
-        return null;
+        cache.put(field, found);
+        return found;
     }
 
     /** record 组件的说明写在类 Javadoc 的 @param 里 */
@@ -3827,7 +4476,7 @@ final class Analyzer {
         if (open < 0 || close <= open) {
             return Collections.emptyMap();
         }
-        ClassRef ref = classIndex.get(simpleType(declaredType));
+        ClassRef ref = uniqueClass(simpleType(declaredType));
         if (ref == null) {
             return Collections.emptyMap();
         }
@@ -3855,8 +4504,7 @@ final class Analyzer {
         }
         String resolved = type;
         for (Map.Entry<String, String> e : typeVars.entrySet()) {
-            resolved = resolved.replaceAll("\\b" + Pattern.quote(e.getKey()) + "\\b",
-                    Matcher.quoteReplacement(e.getValue()));
+            resolved = replaceWord(resolved, e.getKey(), e.getValue());
         }
         return resolved;
     }
@@ -3920,10 +4568,6 @@ final class Analyzer {
         return null;
     }
 
-    static AnnotationExpr fieldAnnotation(FieldDeclaration fd, String simpleName) {
-        return annotationIn(fd.getAnnotations(), simpleName);
-    }
-
     /** 取注解成员的字面写法，用于枚举值，如 requiredMode = REQUIRED */
     static String annotationToken(AnnotationExpr a, String name) {
         if (a instanceof NormalAnnotationExpr na) {
@@ -3946,50 +4590,6 @@ final class Analyzer {
             }
         }
         return false;
-    }
-
-    void handlePutAll(MethodCallExpr mc, Map<String, LinkedHashMap<String, FieldVal>> vars) {
-        String var = scopeName(mc);
-        if (var == null || mc.getArguments().isEmpty()) {
-            return;
-        }
-        if (mc.getArgument(0) instanceof NameExpr ne) {
-            LinkedHashMap<String, FieldVal> src = vars.get(ne.getNameAsString());
-            if (src != null) {
-                vars.computeIfAbsent(var, k -> new LinkedHashMap<>()).putAll(src);
-            }
-        }
-    }
-
-    String resolveOutputVar(MethodDeclaration md, BlockStmt body) {
-        List<com.github.javaparser.ast.stmt.Statement> stmts = body.getStatements();
-        for (int i = stmts.size() - 1; i >= 0; i--) {
-            Optional<ReturnStmt> ret = stmts.get(i).findFirst(ReturnStmt.class);
-            if (ret.isEmpty()) {
-                continue;
-            }
-            Expression e = ret.get().getExpression().orElse(null);
-            Expression unwrapped = unwrapReturn(e);
-            if (unwrapped instanceof NameExpr ne) {
-                return ne.getNameAsString();
-            }
-            return null;
-        }
-        return null;
-    }
-
-    Expression unwrapReturn(Expression e) {
-        int guard = 0;
-        while (e instanceof MethodCallExpr mc && guard++ < 3) {
-            if (isMapOfCall(mc)) {
-                return null;
-            }
-            if (!MapPeek.WRAPPER_CALLS.contains(mc.getNameAsString()) || mc.getArguments().isEmpty()) {
-                return null;
-            }
-            e = mc.getArgument(0);
-        }
-        return e;
     }
 
     // ==================== 通用工具 ====================
@@ -4078,6 +4678,9 @@ final class Analyzer {
         if (e instanceof FieldAccessExpr fa) {
             String scope = fa.getScope().toString();
             String key = scope + "." + fa.getNameAsString();
+            if (ambiguousConsts.contains(key)) {
+                return null;
+            }
             String v = constByQualified.get(key);
             if (v != null) {
                 return new KeyInfo(v, constDocByQualified.get(key));
@@ -4093,11 +4696,6 @@ final class Analyzer {
             }
         }
         return null;
-    }
-
-    String literalKey(Expression e) {
-        KeyInfo info = keyInfo(e);
-        return info == null ? null : info.key();
     }
 
     LinkedHashMap<String, FieldVal> mapOfFields(MethodCallExpr mc, ExtractCtx ctx, int depth) {
@@ -4256,8 +4854,6 @@ final class Analyzer {
         return trimTitle(doc == null ? md.getNameAsString() : doc);
     }
 
-    /** 去掉标题末尾的句号，避免「登录方法。」这类多余标点 */
-
     /** 接口长描述：@Operation(description) > @ApiOperation(notes) > JavaDoc 正文 */
     String methodDescription(MethodDeclaration md) {
         AnnotationExpr operation = annotation(md, "Operation");
@@ -4337,25 +4933,7 @@ final class Analyzer {
         return null;
     }
 
-
-
-    /** 取数组注解的第一个字符串，如 @Api(tags = {"订单"}) */
-
-
-    /** JavaDoc 首句，去掉块标签与 HTML */
-
-    /** JavaDoc 首句之后的内容 */
-
-    /** 只留正文：去掉每行行首的星号，遇到 @param 等块标签就停止 */
-
-
-
-
     /** 尽力推断字段类型，失败降级为 string + low，绝不猜 */
-    TypeInfo inferType(Expression e) {
-        return inferType(e, Collections.emptyMap());
-    }
-
     TypeInfo inferType(Expression e, Map<String, String> varTypes) {
         if (e == null) {
             return UNKNOWN_TYPE;
@@ -4422,7 +5000,7 @@ final class Analyzer {
     static final TypeInfo UNKNOWN_TYPE = new TypeInfo("string", null, "low");
 
     static TypeInfo fromJavaType(String rawType, String confidence) {
-        String t = rawType == null ? "" : rawType.replaceAll("<.*>", "").trim();
+        String t = TypeUtils.rawType(rawType);
         switch (t) {
             case "int", "Integer", "short", "Short", "byte", "Byte":
                 return new TypeInfo("integer", "int32", confidence);
@@ -4670,42 +5248,173 @@ final class Analyzer {
         return "";
     }
 
-    static String classBasePath(ClassOrInterfaceDeclaration cls) {
+    /**
+     * 类级基础路径：本类没有 @RequestMapping 时回溯父类/接口，
+     * 支持 Swagger 风格接口（接口声明路径，实现类只做实现）。
+     */
+    /**
+     * 类级 @RequestMapping 的路径列表：本类没写时回溯父类/接口；
+     * 都没写时返回 [""]，表示没有类级前缀。
+     */
+    List<String> classBasePathsInherited(ClassOrInterfaceDeclaration cls, Path file) {
+        List<String> own = classBasePaths(cls);
+        if (!own.isEmpty()) {
+            return own;
+        }
+        List<ClassOrInterfaceDeclaration> queue = new ArrayList<>();
+        List<Path> files = new ArrayList<>();
+        Set<String> visited = new HashSet<>();
+        addSupertypes(cls, file, queue, files, visited);
+        for (int i = 0; i < queue.size(); i++) {
+            List<String> paths = classBasePaths(queue.get(i));
+            if (!paths.isEmpty()) {
+                return paths;
+            }
+            addSupertypes(queue.get(i), files.get(i), queue, files, visited);
+        }
+        return List.of("");
+    }
+
+    /** 方法级映射注解：本类没写时回溯父类/接口的同名同参数量方法，返回声明该注解的方法 */
+    MethodDeclaration inheritedMappingMethod(MethodDeclaration md, Path file) {
+        ClassOrInterfaceDeclaration owner = md.findAncestor(ClassOrInterfaceDeclaration.class).orElse(null);
+        if (owner == null) {
+            return null;
+        }
+        List<ClassOrInterfaceDeclaration> queue = new ArrayList<>();
+        List<Path> files = new ArrayList<>();
+        Set<String> visited = new HashSet<>();
+        addSupertypes(owner, file, queue, files, visited);
+        // 同名同参数个数的重载可能不止一个，按参数类型相似度择优，避免两个重载拿到同一个映射
+        MethodDeclaration best = null;
+        int bestScore = Integer.MIN_VALUE;
+        for (int i = 0; i < queue.size(); i++) {
+            for (MethodDeclaration cand : queue.get(i).getMethods()) {
+                if (!cand.getNameAsString().equals(md.getNameAsString())
+                        || cand.getParameters().size() != md.getParameters().size()) {
+                    continue;
+                }
+                if (mappingAnnotation(cand) == null) {
+                    continue;
+                }
+                int score = paramMatchScore(cand, md);
+                if (score > bestScore) {
+                    best = cand;
+                    bestScore = score;
+                }
+            }
+            addSupertypes(queue.get(i), files.get(i), queue, files, visited);
+        }
+        return best;
+    }
+
+    /** 参数类型相似度：同类型 +2，泛型/Object 等可擦除类型 +1，其它 -1 */
+    static int paramMatchScore(MethodDeclaration declared, MethodDeclaration impl) {
+        int score = 0;
+        for (int i = 0; i < declared.getParameters().size(); i++) {
+            String a = simpleType(declared.getParameter(i).getTypeAsString());
+            String b = simpleType(impl.getParameter(i).getTypeAsString());
+            if (a.equalsIgnoreCase(b)) {
+                score += 2;
+            } else if (isErasedParamType(a) || isErasedParamType(b)) {
+                score += 1;
+            } else {
+                score -= 1;
+            }
+        }
+        return score;
+    }
+
+    static boolean isErasedParamType(String type) {
+        String t = type == null ? "" : type.trim();
+        return t.equals("Object") || t.equals("?") || (t.length() == 1 && Character.isUpperCase(t.charAt(0)));
+    }
+
+
+    /** 入参建模关心的注解：父接口声明的参数注解按位置复制到实现方法参数上 */
+    static final Set<String> PARAM_ANNOTATIONS = Set.of(
+            "RequestParam", "PathVariable", "RequestHeader", "CookieValue",
+            "RequestBody", "RequestPart");
+
+    static void inheritParamAnnotations(MethodDeclaration from, MethodDeclaration to) {
+        List<Parameter> src = from.getParameters();
+        List<Parameter> dst = to.getParameters();
+        if (src.size() != dst.size()) {
+            return;
+        }
+        for (int i = 0; i < dst.size(); i++) {
+            Parameter source = src.get(i);
+            Parameter target = dst.get(i);
+            for (AnnotationExpr ann : source.getAnnotations()) {
+                String name = ann.getName().getIdentifier();
+                if (!PARAM_ANNOTATIONS.contains(name)) {
+                    continue;
+                }
+                boolean exists = target.getAnnotations().stream()
+                        .anyMatch(x -> x.getName().getIdentifier().equals(name));
+                if (!exists) {
+                    // 复制一份，避免两个方法共享同一个 AST 节点
+                    target.addAnnotation(ann.clone());
+                }
+            }
+        }
+    }
+
+    /** 把父类与接口按广度优先加入队列；visited 避免循环继承无限展开 */
+    void addSupertypes(ClassOrInterfaceDeclaration cls, Path file,
+                       List<ClassOrInterfaceDeclaration> out, List<Path> files,
+                       Set<String> visited) {
+        List<ClassOrInterfaceType> parents = new ArrayList<>(cls.getExtendedTypes());
+        parents.addAll(cls.getImplementedTypes());
+        for (ClassOrInterfaceType t : parents) {
+            ClassRef ref = resolveClass(t.getNameAsString(), file);
+            if (ref == null || ref.cls() == null || !visited.add(ref.name())) {
+                continue;
+            }
+            out.add(ref.cls());
+            files.add(ref.file());
+        }
+    }
+
+    static List<String> classBasePaths(ClassOrInterfaceDeclaration cls) {
         AnnotationExpr a = cls.getAnnotations().stream()
                 .filter(x -> x.getName().getIdentifier().equals("RequestMapping"))
                 .findFirst()
                 .orElse(null);
-        return a == null ? "" : pathOf(a);
+        return a == null ? List.of() : pathsOf(a);
     }
 
-    static String methodPath(AnnotationExpr a) {
-        String p = pathOf(a);
-        return p;
-    }
-
-    static String pathOf(AnnotationExpr a) {
+    /**
+     * Mapping 上声明的全部路径：数组写法 {@code {"/a","/b"}} 全部保留，缺省返回 [""]。
+     * 原实现只取数组第一个元素，会静默漏掉其余路径。
+     */
+    static List<String> pathsOf(AnnotationExpr a) {
+        LinkedHashSet<String> out = new LinkedHashSet<>();
         if (a instanceof SingleMemberAnnotationExpr sm) {
-            return literalPath(sm.getMemberValue());
-        }
-        if (a instanceof NormalAnnotationExpr na) {
+            collectPaths(sm.getMemberValue(), out);
+        } else if (a instanceof NormalAnnotationExpr na) {
             for (MemberValuePair pair : na.getPairs()) {
                 if (pair.getNameAsString().equals("value") || pair.getNameAsString().equals("path")) {
-                    return literalPath(pair.getValue());
+                    collectPaths(pair.getValue(), out);
                 }
             }
         }
-        return "";
+        if (out.isEmpty()) {
+            out.add("");
+        }
+        return new ArrayList<>(out);
     }
 
-    static String literalPath(Expression e) {
+    static void collectPaths(Expression e, Set<String> out) {
         if (e instanceof StringLiteralExpr s) {
-            return s.asString();
+            out.add(s.asString());
+        } else if (e instanceof ArrayInitializerExpr arr) {
+            for (Expression value : arr.getValues()) {
+                if (value instanceof StringLiteralExpr s) {
+                    out.add(s.asString());
+                }
+            }
         }
-        if (e instanceof ArrayInitializerExpr arr && !arr.getValues().isEmpty()) {
-            Expression first = arr.getValues().get(0);
-            return first instanceof StringLiteralExpr s ? s.asString() : "";
-        }
-        return "";
     }
 
     static String joinPath(String base, String sub) {
@@ -4742,7 +5451,10 @@ final class Analyzer {
     }
 
     String rel(Path p) {
-        Path abs = p.toAbsolutePath();
+        return relCache.computeIfAbsent(p.toAbsolutePath().normalize(), this::computeRel);
+    }
+
+    private String computeRel(Path abs) {
         for (Path root : args.resolveDirs) {
             try {
                 return root.toAbsolutePath().relativize(abs).toString().replace('\\', '/');
@@ -4750,10 +5462,10 @@ final class Analyzer {
                 // 不同盘符时尝试下一个根目录
             }
         }
-        return p.toString().replace('\\', '/');
+        return abs.toString().replace('\\', '/');
     }
 
-    static String brief(Exception e) {
+    static String brief(Throwable e) {
         String m = e.getMessage();
         if (m == null) {
             return e.getClass().getSimpleName();

@@ -1,6 +1,5 @@
 package mappeek;
 
-import com.github.javaparser.ast.expr.Expression;
 import com.github.javaparser.ast.expr.MethodCallExpr;
 
 import java.util.ArrayList;
@@ -17,7 +16,15 @@ final class TypeUtils {
         if (type == null) {
             return "";
         }
-        String s = type.trim().replaceAll("<.*>", "").trim();
+        String s = type.trim();
+        // 手工去掉泛型参数，避免在热路径（每个字段都会调用）反复编译 replaceAll 正则
+        int open = s.indexOf('<');
+        if (open >= 0) {
+            int close = s.lastIndexOf('>');
+            if (close > open) {
+                s = (s.substring(0, open) + s.substring(close + 1)).trim();
+            }
+        }
         while (s.endsWith("[]")) {
             s = s.substring(0, s.length() - 2).trim();
         }

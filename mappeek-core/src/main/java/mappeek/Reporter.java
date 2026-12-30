@@ -50,7 +50,7 @@ final class Reporter {
 
     /** mappeek-edit.csv 的固定列；之外的列按原表头顺序原样保留，不参与扫描语义 */
     static final String EDIT_HEADER = "apiKey,direction,field,type,required,confidence,"
-            + "description,summary,deleted,rootArray,endpoint,endpointEdited";
+            + "description,summary,deleted,rootArray,endpoint,endpointEdited,in";
 
     static final List<String> EDIT_COLUMNS = List.of(EDIT_HEADER.split(","));
 
@@ -58,6 +58,8 @@ final class Reporter {
     String buildEditCsv(Report r) {
         // 固定列之外的扩展列先读旧的再写回去：不同版本的核心 / 插件交替运行时不会互相丢掉新列
         EditExtras extras = EditExtras.read(outDir.resolve("mappeek-edit.csv"));
+        // 旧 CSV 的 apiKey 没有参数签名：唯一对应时迁移到新 key，扩展列才不会整片丢失
+        extras.remapApiKeys(MapPeek.legacyKeyRemap(r.apis));
         StringBuilder sb = new StringBuilder(EDIT_HEADER);
         for (String name : extras.names) {
             sb.append(',').append(csv(name));
@@ -94,7 +96,8 @@ final class Reporter {
                     .append(csv(api.summary == null ? "" : api.summary)).append(',')
                     .append(deleted).append(',').append(arrayDepth).append(',')
                     .append(csv(endpointOf(api))).append(',')
-                    .append(api.endpointEdited);
+                    .append(api.endpointEdited).append(',')
+                    .append(csv(f.paramIn == null ? "" : f.paramIn));
             String[] kept = extras.values.get(EditExtras.key(api.key, direction, f.name, deleted));
             for (int i = 0; i < extras.names.size(); i++) {
                 sb.append(',').append(csv(kept != null && i < kept.length ? kept[i] : ""));
@@ -114,6 +117,16 @@ final class Reporter {
 
         static String key(String apiKey, String direction, String field, boolean deleted) {
             return apiKey + '|' + direction + '|' + field + '|' + deleted;
+        }
+
+        /** 旧 CSV 的 apiKey 没有参数签名：按唯一映射改写 key，避免升级后扩展列整片丢失 */
+        void remapApiKeys(Map<String, String> remap) {
+            if (remap.isEmpty() || values.isEmpty()) {
+                return;
+            }
+            Map<String, String[]> copy = new HashMap<>(values);
+            values.clear();
+            copy.forEach((key, kept) -> values.put(MapPeek.remapApiKey(key, remap), kept));
         }
 
         static EditExtras read(Path csv) {
@@ -272,9 +285,9 @@ final class Reporter {
         }
 
         sb.append("## 下一步\n\n");
-        sb.append("1. 打开 `mappeek-groundtruth.csv`，在 `expected` 列填写该接口真实存在的字段（用 `|` 分隔）\n");
+        sb.append("1. 打开 `mappeek-groundtruth.csv`，按 `direction` 列分别填写 `expected`（用 `|` 分隔）；请求参数填 request 行，响应字段填 response 行\n");
         sb.append("2. 至少填 20 个涉及 Map 的接口\n");
-        sb.append("3. 执行 `java -jar mappeek.jar --verify m0-out/mappeek-groundtruth.csv` 查看召回率与字段名错误率\n");
+        sb.append("3. 执行 `java -jar mappeek.jar --verify m0-out/mappeek-groundtruth.csv` 查看总召回率与按方向拆分的召回率\n");
         return sb.toString();
     }
 
@@ -293,51 +306,146 @@ final class Reporter {
 
     String buildGroundTruth(Report r) throws IOException {
         Path gt = outDir.resolve("mappeek-groundtruth.csv");
-        Map<String, String> previous = new LinkedHashMap<>();
+        // 旧版（4 列，不区分方向）已填写的期望；新版按 apiKey|direction 保存
+        Map<String, String> previousMerged = new LinkedHashMap<>();
+        Map<String, String> previousByDirection = new LinkedHashMap<>();
         if (Files.isRegularFile(gt)) {
             List<String> oldLines = Files.readAllLines(gt, StandardCharsets.UTF_8);
+            List<String> header = oldLines.isEmpty()
+                    ? List.of() : parseCsvLine(oldLines.get(0));
+            int dirIdx = header.indexOf("direction");
+            int expectedIdx = header.indexOf("expected");
             for (int i = 1; i < oldLines.size(); i++) {
                 List<String> cols = parseCsvLine(oldLines.get(i));
-                if (cols.size() >= 4 && !cols.get(3).isBlank()) {
-                    previous.put(cols.get(0), cols.get(3).trim());
+                if (cols.size() < 4) {
+                    continue;
+                }
+                if (dirIdx >= 0 && expectedIdx >= 0 && cols.size() > Math.max(dirIdx, expectedIdx)) {
+                    String direction = cols.get(dirIdx).trim();
+                    String expected = cols.get(expectedIdx).trim();
+                    if (!expected.isBlank()) {
+                        previousByDirection.put(cols.get(0) + "|" + direction, expected);
+                    }
+                } else if (!cols.get(3).isBlank()) {
+                    previousMerged.put(cols.get(0), cols.get(3).trim());
                 }
             }
         }
-        StringBuilder sb = new StringBuilder("apiKey,role,detected,expected\n");
+        // 旧版 apiKey 不含参数签名：能唯一对应时先迁移，历史人工期望才不会整片丢失
+        Map<String, String> remap = MapPeek.legacyKeyRemap(r.apis);
+        MapPeek.remapKeys(previousMerged, remap);
+        MapPeek.remapKeys(previousByDirection, remap);
+        StringBuilder sb = new StringBuilder("apiKey,role,direction,detected,expected\n");
         for (ApiModel a : r.apis) {
-            List<String> names = new ArrayList<>(a.fields.keySet());
-            Collections.sort(names);
-            sb.append(csv(a.key)).append(',').append(csv(a.role)).append(',')
-                    .append(csv(String.join("|", names))).append(',')
-                    .append(csv(previous.getOrDefault(a.key, ""))).append('\n');
+            boolean any = false;
+            for (String direction : new String[]{"request", "response"}) {
+                boolean present = "request".equals(direction) ? a.mapIn : a.mapOut;
+                if (!present) {
+                    continue;
+                }
+                any = true;
+                Map<String, FieldModel> source = "request".equals(direction)
+                        ? a.requestFields : a.responseFields;
+                List<String> names = new ArrayList<>(source.keySet());
+                Collections.sort(names);
+                String detected = String.join("|", names);
+                String expected = expectedFor(a, direction, detected,
+                        previousMerged, previousByDirection);
+                sb.append(csv(a.key)).append(',').append(csv(a.role)).append(',')
+                        .append(direction).append(',').append(csv(detected)).append(',')
+                        .append(csv(expected)).append('\n');
+            }
+            if (!any) {
+                // 两个方向都没有字段的接口仍保留一行，避免模板里凭空少掉接口
+                List<String> names = new ArrayList<>(a.fields.keySet());
+                Collections.sort(names);
+                sb.append(csv(a.key)).append(',').append(csv(a.role)).append(',')
+                        .append(',').append(csv(String.join("|", names))).append(',')
+                        .append(csv(previousMerged.getOrDefault(a.key, ""))).append('\n');
+            }
         }
         return sb.toString();
     }
 
-    void verify(Path groundTruth) throws IOException {
+    /**
+     * 按方向取历史期望：新版模板按 apiKey|direction 直接复用；
+     * 旧版 4 列模板迁移时，只保留该方向确实检测到的字段，未匹配到任何方向的
+     * 历史人工字段并入 request 行（输入字段占多数），避免静默丢失用户填写内容。
+     */
+    static String expectedFor(ApiModel a, String direction, String detected,
+                              Map<String, String> merged, Map<String, String> byDirection) {
+        String saved = byDirection.get(a.key + "|" + direction);
+        if (saved != null) {
+            return saved;
+        }
+        String old = merged.get(a.key);
+        if (old == null) {
+            return "";
+        }
+        Set<String> detectedSet = splitPipe(detected);
+        Set<String> keep = splitPipe(old);
+        Set<String> unmatched = new LinkedHashSet<>(keep);
+        Set<String> allDetected = new LinkedHashSet<>();
+        for (String dir : new String[]{"request", "response"}) {
+            Map<String, FieldModel> source = "request".equals(dir) ? a.requestFields : a.responseFields;
+            allDetected.addAll(source.keySet());
+        }
+        unmatched.removeAll(allDetected);
+        keep.retainAll(detectedSet);
+        if ("request".equals(direction)) {
+            keep.addAll(unmatched);
+        }
+        return String.join("|", keep);
+    }
+
+    /** 校验结果：召回率 / 字段名错误率（百分比）与是否满足 CI 门禁 */
+    record VerifyResult(double recall, double wrongRate, boolean passed) {
+    }
+
+    /**
+     * 与人工填写的 groundtruth 对比。
+     * minRecall / maxWrong 为可选的 CI 门禁阈值，未传时只要跑完就算通过；
+     * quiet=true（--json 模式）时不再打印人类可读文本，保证 stdout 只有一行 JSON。
+     */
+    VerifyResult verify(Path groundTruth, Double minRecall, Double maxWrong, boolean quiet)
+            throws IOException {
         if (!Files.isRegularFile(groundTruth)) {
-            System.out.println("错误: 找不到 " + groundTruth);
-            return;
+            throw new IOException("找不到 " + groundTruth);
         }
         Files.createDirectories(outDir);
         List<String> lines = Files.readAllLines(groundTruth, StandardCharsets.UTF_8);
+        // 同时兼容旧版 4 列（不区分方向）与新版 5 列（含 direction）模板
+        List<String> header = lines.isEmpty() ? List.of() : parseCsvLine(lines.get(0));
+        int dirIdx = header.indexOf("direction");
+        int detectedIdx = header.indexOf("detected");
+        int expectedIdx = header.indexOf("expected");
+        boolean directionAware = dirIdx >= 0 && detectedIdx >= 0 && expectedIdx >= 0;
+        if (detectedIdx < 0) {
+            detectedIdx = 2;
+        }
+        if (expectedIdx < 0) {
+            expectedIdx = 3;
+        }
         int hit = 0;
         int expectedTotal = 0;
         int detectedTotal = 0;
         int wrong = 0;
         int unfilled = 0;
+        // 每个方向的 {命中, 期望, 检测, 多出}
+        Map<String, int[]> byDirection = new LinkedHashMap<>();
         StringBuilder detail = new StringBuilder();
         detail.append("# M0 校验结果\n\n");
-        detail.append("| 接口 | 期望 | 命中 | 漏掉 | 多出 |\n|---|---|---|---|---|\n");
+        detail.append("| 接口 | 方向 | 期望 | 命中 | 漏掉 | 多出 |\n|---|---|---|---|---|---|\n");
 
         for (int i = 1; i < lines.size(); i++) {
             List<String> cols = parseCsvLine(lines.get(i));
-            if (cols.size() < 4) {
+            if (cols.size() <= Math.max(detectedIdx, expectedIdx)) {
                 continue;
             }
             String apiKey = cols.get(0);
-            String detectedRaw = cols.get(2);
-            String expectedRaw = cols.get(3);
+            String direction = dirIdx >= 0 && cols.size() > dirIdx ? cols.get(dirIdx).trim() : "";
+            String detectedRaw = cols.get(detectedIdx);
+            String expectedRaw = cols.get(expectedIdx);
             if (expectedRaw.isBlank()) {
                 unfilled++;
                 continue;
@@ -355,7 +463,16 @@ final class Reporter {
             expectedTotal += expected.size();
             detectedTotal += detected.size();
             wrong += extra.size();
-            detail.append("| `").append(apiKey).append("` | ").append(expected.size())
+            if (!direction.isEmpty()) {
+                int[] stats = byDirection.computeIfAbsent(direction, k -> new int[4]);
+                stats[0] += hitSet.size();
+                stats[1] += expected.size();
+                stats[2] += detected.size();
+                stats[3] += extra.size();
+            }
+            detail.append("| `").append(apiKey).append("` | ")
+                    .append(direction.isEmpty() ? "-" : direction).append(" | ")
+                    .append(expected.size())
                     .append(" | ").append(hitSet.size())
                     .append(" | ").append(missing.isEmpty() ? "-" : String.join(", ", missing))
                     .append(" | ").append(extra.isEmpty() ? "-" : String.join(", ", extra))
@@ -364,13 +481,16 @@ final class Reporter {
 
         double recall = expectedTotal == 0 ? 0 : (hit * 100.0 / expectedTotal);
         double wrongRate = detectedTotal == 0 ? 0 : (wrong * 100.0 / detectedTotal);
+        // CI 门禁：召回率不得低于 minRecall，字段名错误率不得高于 maxWrong
+        boolean passed = (minRecall == null || recall >= minRecall)
+                && (maxWrong == null || wrongRate <= maxWrong);
 
         detail.append('\n');
         detail.append("## 结论\n\n");
         detail.append("- 已填写接口数：").append(lines.size() - 1 - unfilled).append("\n");
         detail.append("- 未填写接口数：").append(unfilled).append("\n");
-        detail.append("- 召回率：").append(String.format("%.1f", recall)).append("%\n");
-        detail.append("- 字段名错误率：").append(String.format("%.1f", wrongRate)).append("%\n\n");
+        detail.append("- 召回率：").append(String.format(java.util.Locale.ROOT, "%.1f", recall)).append("%\n");
+        detail.append("- 字段名错误率：").append(String.format(java.util.Locale.ROOT, "%.1f", wrongRate)).append("%\n\n");
         detail.append("判定：");
         if (recall >= 75 && wrongRate < 5) {
             detail.append("**达标，可以进入 M1**\n");
@@ -379,13 +499,64 @@ final class Reporter {
         } else {
             detail.append("**处于中间区间，建议只做 MyBatis 那部分**\n");
         }
+        if (minRecall != null || maxWrong != null) {
+            detail.append("\n门禁：");
+            if (minRecall != null) {
+                detail.append("召回率 >= ").append(String.format(java.util.Locale.ROOT, "%.1f", minRecall)).append("%");
+            }
+            if (minRecall != null && maxWrong != null) {
+                detail.append("，");
+            }
+            if (maxWrong != null) {
+                detail.append("字段名错误率 <= ").append(String.format(java.util.Locale.ROOT, "%.1f", maxWrong)).append("%");
+            }
+            detail.append(" -> ").append(passed ? "**通过**\n" : "**未通过**\n");
+        }
+        if (!directionAware) {
+            detail.append("\n> 当前模板未区分方向；重新扫描会生成 direction 列，可分别统计 request / response。\n");
+        }
+        if (!byDirection.isEmpty()) {
+            detail.append("\n## 按方向统计\n\n");
+            detail.append("| 方向 | 期望 | 命中 | 召回率 | 多出 | 错误率 |\n");
+            detail.append("|---|---|---|---|---|---|\n");
+            for (Map.Entry<String, int[]> entry : byDirection.entrySet()) {
+                int[] stats = entry.getValue();
+                double dirRecall = stats[1] == 0 ? 0 : (stats[0] * 100.0 / stats[1]);
+                double dirWrong = stats[2] == 0 ? 0 : (stats[3] * 100.0 / stats[2]);
+                detail.append("| ").append(entry.getKey()).append(" | ").append(stats[1])
+                        .append(" | ").append(stats[0])
+                        .append(" | ").append(String.format(java.util.Locale.ROOT, "%.1f", dirRecall)).append("%")
+                        .append(" | ").append(stats[3])
+                        .append(" | ").append(String.format(java.util.Locale.ROOT, "%.1f", dirWrong)).append("%")
+                        .append(" |\n");
+            }
+        }
 
-        MapPeek.writeAtomic(outDir.resolve("mappeek-verify.md"), detail.toString());
-        System.out.println();
-        System.out.println("==== M0 校验结果 ====");
-        System.out.printf("召回率        : %.1f%%%n", recall);
-        System.out.printf("字段名错误率  : %.1f%%%n", wrongRate);
-        System.out.println("明细: " + outDir.resolve("mappeek-verify.md"));
+        // 与扫描/保存路径一致：写产物前先拿输出目录锁，避免并发进程写坏同一个文件
+        try (AutoCloseable ignored = MapPeek.lockOutDir(outDir)) {
+            MapPeek.writeAtomic(outDir.resolve("mappeek-verify.md"), detail.toString());
+        } catch (IOException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new IOException(ex);
+        }
+        if (!quiet) {
+            System.out.println();
+            System.out.println("==== M0 校验结果 ====");
+            System.out.printf(java.util.Locale.ROOT, "召回率        : %.1f%%%n", recall);
+            System.out.printf(java.util.Locale.ROOT, "字段名错误率  : %.1f%%%n", wrongRate);
+            for (Map.Entry<String, int[]> entry : byDirection.entrySet()) {
+                int[] stats = entry.getValue();
+                double dirRecall = stats[1] == 0 ? 0 : (stats[0] * 100.0 / stats[1]);
+                System.out.printf(java.util.Locale.ROOT, "%-13s : 召回 %.1f%%（期望 %d）%n",
+                        entry.getKey(), dirRecall, stats[1]);
+            }
+            if (minRecall != null || maxWrong != null) {
+                System.out.println("门禁          : " + (passed ? "通过" : "未通过"));
+            }
+            System.out.println("明细: " + outDir.resolve("mappeek-verify.md"));
+        }
+        return new VerifyResult(recall, wrongRate, passed);
     }
 
     static Set<String> splitPipe(String s) {

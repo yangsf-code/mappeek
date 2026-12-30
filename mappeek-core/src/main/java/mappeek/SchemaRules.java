@@ -11,22 +11,23 @@ public final class SchemaRules {
     }
 
     /**
-     * 计算一个字段最终输出的 JSON Schema 类型。
+     * 计算一个字段自身的 JSON Schema 类型（不含字段名里的 [] 包装）。
      *
-     * @param hasChildren 是否有子字段（有子字段时必然是 object，数组层级在外层再包）
-     * @param arrayDepth  字段名里的 [] 层数（rows[][] 记为 2）
-     * @param type        归一后的字段类型
+     * <p>「[] 包装」统一由调用方按数组层数在外层逐层包裹，这里只决定最内层的类型，
+     * 避免预览和导出各自把 [] 算进来后得到 array&lt;array&lt;...&gt;&gt; 或 string 带 items 这类不一致。</p>
+     *
+     * @param hasChildren 是否有子字段（有子字段时必然是 object）
+     * @param type        归一后的字段类型；array 表示“未知元素类型的数组”，按字符串数组输出最内层
      */
-    public static String resolveType(boolean hasChildren, int arrayDepth, String type) {
+    public static String resolveType(boolean hasChildren, String type) {
         if (hasChildren) {
             return "object";
         }
-        if (arrayDepth == 0 && "array".equals(type)) {
-            // 手工新增的字段名不带 []，类型选了 array 就按字符串数组输出
+        if ("array".equals(type)) {
+            // 元素类型未知的数组：最内层按字符串数组输出，[] 层数由调用方在外层继续包
             return "array";
         }
-        if (type == null || "array".equals(type)) {
-            // 带 [] 但不是数组、或类型未知的父节点，统一按对象展开
+        if (type == null) {
             return "object";
         }
         return type;

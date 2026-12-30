@@ -32,10 +32,13 @@ import javax.swing.JSplitPane;
 import javax.swing.JTable;
 import javax.swing.JTextArea;
 import javax.swing.JTextField;
+import javax.swing.ListSelectionModel;
 import javax.swing.RowSorter;
 import javax.swing.SortOrder;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import javax.swing.TransferHandler;
 import javax.swing.event.TableModelEvent;
 import javax.swing.JTabbedPane;
@@ -105,6 +108,8 @@ final class FieldsPanel extends JPanel {
     private String activeApi;
     /** 当前接口标题，统一编辑后同步到该接口的所有参数行 */
     private final JTextField titleField = new JTextField();
+    /** 参数表过滤关键字：只影响视图，不改动 CSV 与保存结果 */
+    private final JTextField searchField = new JTextField();
     private final DefaultTableModel model;
     private final JTabbedPane tabs = new JTabbedPane();
     private final JTable requestTable;
@@ -129,6 +134,12 @@ final class FieldsPanel extends JPanel {
     private final Map<String, String> endpoints = new LinkedHashMap<>();
     /** 人工删除的扫描字段，保存时以 deleted=true 写回，防止下次扫描把它复活 */
     private final List<String[]> deletedRows = new ArrayList<>();
+    /** 撤销栈：破坏性操作（删除/移动）前保存整表快照，最多保留 20 步 */
+    private final java.util.ArrayDeque<UndoState> undoStack = new java.util.ArrayDeque<>();
+    private final List<JButton> undoButtons = new ArrayList<>();
+
+    private record UndoState(List<String[]> rows, List<String[]> deleted, Set<String> collapsed) {
+    }
     private Path currentDir;
     private boolean loading;
     private boolean dirty;
@@ -189,9 +200,26 @@ final class FieldsPanel extends JPanel {
                 return;
             }
             Object selected = targetCombo.getSelectedItem();
-            if (selected != null) {
-                loadRows(baseDir().resolve(selected.toString()));
+            if (selected == null) {
+                return;
             }
+            Path target = baseDir().resolve(selected.toString());
+            if (target.equals(currentDir)) {
+                return;
+            }
+            // 切换目标前先把待保存的编辑落盘，避免自动保存窗口内的修改被静默丢弃
+            if (dirty && currentDir != null) {
+                autoSaveTimer.stop();
+                if (!commitAndSave(false)) {
+                    loading = true;
+                    if (currentDir.getFileName() != null) {
+                        targetCombo.setSelectedItem(currentDir.getFileName().toString());
+                    }
+                    loading = false;
+                    return;
+                }
+            }
+            loadRows(target);
         });
         addRow(top, gbc, 0, I18n.t("Target:", "目标："), targetCombo);
 
@@ -279,6 +307,35 @@ final class FieldsPanel extends JPanel {
         gbc.fill = GridBagConstraints.HORIZONTAL;
         top.add(actions, gbc);
         gbc.gridwidth = 1;
+
+        searchField.setToolTipText(I18n.t(
+                "Filter the table by field name / type / description; press Esc to clear",
+                "按字段名/类型/说明过滤参数表；按 Esc 清空"));
+        searchField.getDocument().addDocumentListener(new DocumentListener() {
+            @Override
+            public void insertUpdate(DocumentEvent e) {
+                refreshFilters();
+            }
+
+            @Override
+            public void removeUpdate(DocumentEvent e) {
+                refreshFilters();
+            }
+
+            @Override
+            public void changedUpdate(DocumentEvent e) {
+                refreshFilters();
+            }
+        });
+        searchField.addKeyListener(new java.awt.event.KeyAdapter() {
+            @Override
+            public void keyPressed(java.awt.event.KeyEvent e) {
+                if (e.getKeyCode() == java.awt.event.KeyEvent.VK_ESCAPE) {
+                    searchField.setText("");
+                }
+            }
+        });
+        addRow(top, gbc, 4, I18n.t("Find:", "搜索："), searchField);
 
         JPanel previewHeader = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 4));
         previewHeader.add(new JLabel(I18n.t("Preview", "预览")));
@@ -401,12 +458,28 @@ final class FieldsPanel extends JPanel {
             if (!api.equals(String.valueOf(apiCell))) {
                 return false;
             }
+            String keyword = searchField.getText().trim().toLowerCase(java.util.Locale.ROOT);
+            if (!keyword.isEmpty() && !matchesKeyword(entry, keyword)) {
+                return false;
+            }
             if (!treeMode) {
                 return true;
             }
             Object fieldCell = entry.getModel().getValueAt(entry.getIdentifier(), 3);
             return !isHiddenByCollapse(direction, api,
                     fieldCell == null ? "" : fieldCell.toString().trim());
+        }
+
+        /** 关键字命中字段名 / 类型 / 说明任意一列即保留该行 */
+        private boolean matchesKeyword(Entry<? extends DefaultTableModel, ? extends Integer> entry,
+                                       String keyword) {
+            for (int column : new int[]{3, 4, 6}) {
+                Object cell = entry.getModel().getValueAt(entry.getIdentifier(), column);
+                if (cell != null && cell.toString().toLowerCase(java.util.Locale.ROOT).contains(keyword)) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
@@ -432,7 +505,7 @@ final class FieldsPanel extends JPanel {
     }
 
     /** 插件版本，构建时由 build.ps1 同步自 project.properties 的 plugin.version */
-    private static final String PLUGIN_VERSION = "0.1.6";
+    private static final String PLUGIN_VERSION = "0.1.7";
 
     /** 界面上显示插件版本，便于确认运行的是哪一次构建 */
     private static String buildVersion() {
@@ -467,6 +540,20 @@ final class FieldsPanel extends JPanel {
     private void refreshFilters() {
         applyFilter(requestSorter, "request");
         applyFilter(responseSorter, "response");
+        resetStaleLead(requestTable);
+        resetStaleLead(responseTable);
+    }
+
+    /**
+     * 选中行为空时复位锚点/焦点行：clearSelection 不会清掉 lead，
+     * 排序器下一次换算选中行会按旧的 lead 取到已过滤掉的空槽位而抛空指针。
+     */
+    private static void resetStaleLead(JTable table) {
+        ListSelectionModel selection = table.getSelectionModel();
+        if (selection.isSelectionEmpty() && selection.getLeadSelectionIndex() >= 0) {
+            selection.setAnchorSelectionIndex(-1);
+            selection.setLeadSelectionIndex(-1);
+        }
     }
 
     private void applyFilter(TableRowSorter<DefaultTableModel> sorter, String direction) {
@@ -624,8 +711,7 @@ final class FieldsPanel extends JPanel {
                 Map<String, Map<String, Integer>> byParent =
                         siblingRanks.computeIfAbsent(scope, k -> new HashMap<>());
                 String parent = "";
-                StringBuilder order = new StringBuilder(
-                        String.format(java.util.Locale.ROOT, "%04d", scopeRank));
+                StringBuilder order = new StringBuilder(pad4(scopeRank));
                 for (String segment : field.split("\\.")) {
                     if (segment.isEmpty()) {
                         continue;
@@ -637,7 +723,7 @@ final class FieldsPanel extends JPanel {
                         rank = ranks.size();
                         ranks.put(segment, rank);
                     }
-                    order.append('.').append(String.format(java.util.Locale.ROOT, "%04d", rank));
+                    order.append('.').append(pad4(rank));
                     parent = parent.isEmpty() ? segment : parent + "." + segment;
                 }
                 model.setValueAt(order.toString(), i, 7);
@@ -751,7 +837,9 @@ final class FieldsPanel extends JPanel {
     /** 每个方向表格上方提供手动新增/删除/上移下移参数；删除需要先选中并二次确认 */
     private JPanel tablePanel(JTable table, String direction) {
         JButton add = new JButton(I18n.t("Add", "添加"), AllIcons.General.Add);
-        add.setToolTipText(I18n.t("Adds a parameter to the current API", "为当前接口添加一个参数"));
+        add.setToolTipText(I18n.t("Adds a parameter to the current API; select a parameter first "
+                        + "to add it as a sub-field of that parameter",
+                "为当前接口添加参数；先选中某个参数，即可添加为该参数的子字段"));
         add.addActionListener(e -> addRow(direction, table));
         JButton up = new JButton(I18n.t("Up", "上移"), AllIcons.Actions.MoveUp);
         up.setToolTipText(I18n.t("Moves the selected parameter and its sub-fields one position up; "
@@ -763,6 +851,12 @@ final class FieldsPanel extends JPanel {
                         + "rows can also be dragged directly",
                 "把选中的参数（含子字段）下移一位，也可以直接拖动行调整顺序"));
         down.addActionListener(e -> moveField(table, 1));
+        JButton undo = new JButton(I18n.t("Undo", "撤销"), AllIcons.Actions.Undo);
+        undo.setEnabled(false);
+        undo.setToolTipText(I18n.t("Restores the parameter list before the last delete or move",
+                "恢复到上一次删除或移动之前的参数列表"));
+        undo.addActionListener(e -> undoLast());
+        undoButtons.add(undo);
         JButton delete = new JButton(I18n.t("Delete", "删除"), AllIcons.General.Remove);
         delete.setEnabled(false);
         delete.setToolTipText(I18n.t("Deletes the selected parameters; they can be restored with Rescan",
@@ -783,6 +877,7 @@ final class FieldsPanel extends JPanel {
         addBar.add(add);
         addBar.add(up);
         addBar.add(down);
+        addBar.add(undo);
         JPanel deleteBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 2));
         deleteBar.add(delete);
         bar.add(addBar, BorderLayout.WEST);
@@ -832,7 +927,8 @@ final class FieldsPanel extends JPanel {
             return;
         }
         Collections.swap(siblings, index, target);
-        applyFieldOrder(snapshot, api, dir, children, siblings, field);
+        pushUndo();
+        applyFieldOrder(snapshot, api, dir, siblings, field);
     }
 
     /** 拖动参数行调整顺序：拖到目标行上，整块落到目标兄弟之前或之后 */
@@ -904,7 +1000,8 @@ final class FieldsPanel extends JPanel {
             return;
         }
         order.add(position, field);
-        applyFieldOrder(snapshot, api, dir, children, order, field);
+        pushUndo();
+        applyFieldOrder(snapshot, api, dir, order, field);
     }
 
     /** 同名字段或它的子孙都属于同一个移动块 */
@@ -912,37 +1009,76 @@ final class FieldsPanel extends JPanel {
         return field.equals(parent) || isDescendantField(field, parent);
     }
 
-    /** 按新的同级顺序重排该接口+方向的行，并刷新表格 */
+    /**
+     * 按新的同级顺序挪动被移动的子树：只把这一个字段及其子孙整块搬到目标同级位置，
+     * 其余行（含父行缺失的手工字段）保持原位，避免移动一处就重排整个接口的行。
+     */
     private void applyFieldOrder(List<String[]> snapshot, String api, String dir,
-                                 LinkedHashMap<String, List<String>> children,
                                  List<String> order, String field) {
-        children.put(parentOf(field), order);
-        List<String> newOrder = orderedFields(children);
-        // 按新顺序重排该接口+方向的行，放回原来的位置，其他接口的行不动
-        List<String[]> group = new ArrayList<>();
-        for (String[] row : snapshot) {
-            if (api.equals(row[0]) && dir.equalsIgnoreCase(row[1])) {
-                group.add(row);
+        int moveTo = Math.max(0, order.indexOf(field));
+        List<Integer> groupIndexes = new ArrayList<>();
+        List<Integer> blockIndexes = new ArrayList<>();
+        for (int i = 0; i < snapshot.size(); i++) {
+            String[] row = snapshot.get(i);
+            if (!api.equals(row[0]) || !dir.equalsIgnoreCase(row[1])) {
+                continue;
+            }
+            groupIndexes.add(i);
+            if (isSelfOrDescendant(row[2].trim(), field)) {
+                blockIndexes.add(i);
             }
         }
-        List<String[]> sorted = new ArrayList<>();
-        for (String name : newOrder) {
-            for (String[] row : group) {
-                if (name.equals(row[2].trim())) {
-                    sorted.add(row);
+        if (blockIndexes.isEmpty()) {
+            return;
+        }
+        List<String[]> block = new ArrayList<>();
+        for (int index : blockIndexes) {
+            block.add(snapshot.get(index));
+        }
+        List<String[]> rest = new ArrayList<>();
+        for (int index : groupIndexes) {
+            if (!blockIndexes.contains(index)) {
+                rest.add(snapshot.get(index));
+            }
+        }
+        // 有前一个同级字段就落在它整块之后，否则落在下一个同级字段整块之前
+        String parent = parentOf(field);
+        int at;
+        if (moveTo > 0) {
+            String previous = order.get(moveTo - 1);
+            at = rest.size();
+            for (int i = 0; i < rest.size(); i++) {
+                if (isSelfOrDescendant(rest.get(i)[2].trim(), previous)) {
+                    at = i + 1;
                 }
             }
-        }
-        for (String[] row : group) {
-            if (!newOrder.contains(row[2].trim())) {
-                sorted.add(row);
+        } else {
+            String next = order.size() > 1 ? order.get(1) : "";
+            at = -1;
+            for (int i = 0; i < rest.size() && !next.isEmpty(); i++) {
+                if (isSelfOrDescendant(rest.get(i)[2].trim(), next)) {
+                    at = i;
+                    break;
+                }
+            }
+            if (at < 0) {
+                for (int i = 0; i < rest.size(); i++) {
+                    if (parent.equals(parentOf(rest.get(i)[2].trim()))) {
+                        at = i;
+                        break;
+                    }
+                }
+            }
+            if (at < 0) {
+                at = 0;
             }
         }
+        rest.addAll(at, block);
         int next = 0;
         for (int i = 0; i < snapshot.size(); i++) {
             String[] row = snapshot.get(i);
             if (api.equals(row[0]) && dir.equalsIgnoreCase(row[1])) {
-                snapshot.set(i, sorted.get(next++));
+                snapshot.set(i, rest.get(next++));
             }
         }
         rows = snapshot;
@@ -1022,16 +1158,75 @@ final class FieldsPanel extends JPanel {
         }
     }
 
+    /** 四位序号：树形排序键需要按字典序可比，这里手工补零，避免每行都走 String.format */
+    private static String pad4(int value) {
+        String digits = Integer.toString(value);
+        if (digits.length() >= 4) {
+            return digits;
+        }
+        StringBuilder sb = new StringBuilder(4);
+        for (int i = digits.length(); i < 4; i++) {
+            sb.append('0');
+        }
+        return sb.append(digits).toString();
+    }
+
     /** 把界面上的编辑结果同步成一份新的字段行，供排序时使用 */
     private List<String[]> snapshotRows() {
         List<String[]> out = new ArrayList<>();
         for (int i = 0; i < model.getRowCount() && i < rows.size(); i++) {
-            String[] copy = Arrays.copyOf(rows.get(i), 12);
+            // 保留 13 个固定列之外的未知扩展列，否则上移/下移后保存会静默丢掉新版本插件写入的列
+            String[] copy = Arrays.copyOf(rows.get(i), Math.max(13, rows.get(i).length));
             copy[2] = fieldAt(i);
             copy[3] = typeAt(i);
             Object desc = model.getValueAt(i, 6);
             copy[6] = desc == null ? "" : desc.toString().trim();
             out.add(copy);
+        }
+        return out;
+    }
+
+    /** 破坏性操作前压栈；栈满时丢弃最旧一步，避免长时间编辑占用过多内存 */
+    private void pushUndo() {
+        undoStack.push(new UndoState(snapshotRows(), copyRows(deletedRows),
+                new LinkedHashSet<>(collapsedFields)));
+        while (undoStack.size() > 20) {
+            undoStack.removeLast();
+        }
+        updateUndoButtons();
+    }
+
+    /** 撤销上一步删除/移动：整表快照回填后重建表格、树序、接口下拉与预览 */
+    private void undoLast() {
+        UndoState state = undoStack.poll();
+        if (state == null) {
+            return;
+        }
+        rows = copyRows(state.rows());
+        deletedRows.clear();
+        deletedRows.addAll(copyRows(state.deleted()));
+        collapsedFields.clear();
+        collapsedFields.addAll(state.collapsed());
+        renderRows(null);
+        rebuildEndpoints();
+        rebuildApiCombo();
+        dirty = true;
+        autoSaveTimer.restart();
+        updateUndoButtons();
+        statusLabel.setText(I18n.t("Undid the last parameter change", "已撤销上一步参数操作"));
+    }
+
+    private void updateUndoButtons() {
+        boolean enabled = !undoStack.isEmpty();
+        for (JButton button : undoButtons) {
+            button.setEnabled(enabled);
+        }
+    }
+
+    private static List<String[]> copyRows(List<String[]> source) {
+        List<String[]> out = new ArrayList<>(source.size());
+        for (String[] row : source) {
+            out.add(Arrays.copyOf(row, Math.max(13, row.length)));
         }
         return out;
     }
@@ -1060,31 +1255,6 @@ final class FieldsPanel extends JPanel {
             }
         }
         return children;
-    }
-
-    /** 先序遍历字段层级，得到父节点在前、子树连续的字段顺序 */
-    private static List<String> orderedFields(Map<String, List<String>> children) {
-        List<String> out = new ArrayList<>();
-        appendFields(children, "", out);
-        for (List<String> names : children.values()) {
-            for (String name : names) {
-                if (!out.contains(name)) {
-                    out.add(name);
-                }
-            }
-        }
-        return out;
-    }
-
-    private static void appendFields(Map<String, List<String>> children, String parent,
-                                     List<String> out) {
-        for (String name : children.getOrDefault(parent, List.of())) {
-            if (out.contains(name)) {
-                continue;
-            }
-            out.add(name);
-            appendFields(children, name, out);
-        }
     }
 
     /** 用 rows 重建表格，并重新计算树序、过滤与预览；selectField 用于移动后保持选中 */
@@ -1148,20 +1318,87 @@ final class FieldsPanel extends JPanel {
                     NotificationType.WARNING);
             return;
         }
-        String field = uniqueFieldName(apiKey, direction);
+        // 选中某个参数时，新参数加在它下面，支持在任意深层级继续添加；未选中时加到该接口的一级参数末尾
+        String anchor = selectedFieldOf(table, apiKey, direction);
+        String field = uniqueFieldName(apiKey, direction, anchor);
         String summary = titleField.getText().trim();
         String[] row = new String[]{apiKey, direction, field, "string", "false", "manual",
                 "", summary, "false", rootArrayFlag(rootArrayOf(apiKey, direction)),
-                endpointOf(apiKey), "false"};
-        int index = model.getRowCount();
+                endpointOf(apiKey), "false", ""};
+        int index = Math.min(fieldInsertIndex(apiKey, direction, anchor),
+                Math.min(rows.size(), model.getRowCount()));
         rows.add(index, row);
         model.insertRow(index, new Object[]{apiKey, summary, direction, field,
                 "string", "manual", "", ""});
-        int view = table.convertRowIndexToView(index);
-        if (view >= 0) {
+        // 子字段加在折叠的父节点下时先展开，否则新行会被折叠隐藏
+        collapsedFields.remove(scopeKey(direction, apiKey, anchor));
+        markParentObject(apiKey, direction, anchor);
+        // 树序重建会重排视图行号，等重建完成后再选中并进入编辑，避免编辑到别的行
+        SwingUtilities.invokeLater(() -> {
+            int view = table.convertRowIndexToView(index);
+            if (view < 0) {
+                return;
+            }
             table.setRowSelectionInterval(view, view);
-            table.scrollRectToVisible(table.getCellRect(view, 0, true));
+            table.scrollRectToVisible(table.getCellRect(view, 3, true));
             table.editCellAt(view, 3);
+        });
+    }
+
+    /** 选中行对应的字段（限定当前接口 + 方向），作为新增参数的父级；未选中返回空串 */
+    private String selectedFieldOf(JTable table, String apiKey, String direction) {
+        int[] selected = table.getSelectedRows();
+        if (selected.length == 0) {
+            return "";
+        }
+        int modelRow = table.convertRowIndexToModel(selected[0]);
+        if (modelRow < 0 || modelRow >= rows.size()) {
+            return "";
+        }
+        String[] row = rows.get(modelRow);
+        if (!apiKey.equals(row[0]) || !direction.equalsIgnoreCase(row[1])) {
+            return "";
+        }
+        return fieldAt(modelRow);
+    }
+
+    /** 新参数的插入位置：父级子树最后一行的后面；没有父级时接在该接口 + 方向的末尾 */
+    private int fieldInsertIndex(String apiKey, String direction, String anchor) {
+        int end = -1;
+        int afterAnchor = -1;
+        for (int i = 0; i < model.getRowCount() && i < rows.size(); i++) {
+            String[] row = rows.get(i);
+            if (!apiKey.equals(row[0]) || !direction.equalsIgnoreCase(row[1])) {
+                continue;
+            }
+            end = i;
+            if (!anchor.isEmpty() && isSelfOrDescendant(fieldAt(i), anchor)) {
+                afterAnchor = i;
+            }
+        }
+        if (end < 0) {
+            return rows.size();
+        }
+        return afterAnchor >= 0 ? afterAnchor + 1 : end + 1;
+    }
+
+    /** 加上子字段后把父级的标量类型改成 object，避免导出的父节点仍被标注成 string */
+    private void markParentObject(String apiKey, String direction, String anchor) {
+        if (anchor.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < model.getRowCount() && i < rows.size(); i++) {
+            String[] row = rows.get(i);
+            if (!apiKey.equals(row[0]) || !direction.equalsIgnoreCase(row[1])
+                    || !anchor.equals(fieldAt(i))) {
+                continue;
+            }
+            Object cell = model.getValueAt(i, 4);
+            String type = normalizeType(cell == null ? "" : cell.toString(), "string");
+            if (!"object".equals(type) && !"array".equals(type)) {
+                model.setValueAt("object", i, 4);
+            }
+            return;
         }
     }
 
@@ -1210,6 +1447,7 @@ final class FieldsPanel extends JPanel {
         if (sure != Messages.YES) {
             return;
         }
+        pushUndo();
         for (int index : targetRows) {
             if (index < 0 || index >= rows.size()) {
                 continue;
@@ -1217,7 +1455,8 @@ final class FieldsPanel extends JPanel {
             String[] origin = rows.remove(index);
             // 扫描出来的字段要留下删除标记；人工新增的字段直接移除即可
             if (!"manual".equalsIgnoreCase(origin[5])) {
-                String[] marker = Arrays.copyOf(origin, 12);
+                // 删除标记行同样保留扩展列
+                String[] marker = Arrays.copyOf(origin, Math.max(13, origin.length));
                 marker[8] = "true";
                 deletedRows.add(marker);
             }
@@ -1378,7 +1617,7 @@ final class FieldsPanel extends JPanel {
             if (!apiKey.equals(row[0])) {
                 continue;
             }
-            String[] updated = row.length > 11 ? row : Arrays.copyOf(row, 12);
+            String[] updated = row.length > 12 ? row : Arrays.copyOf(row, 13);
             updated[10] = endpoint;
             updated[11] = "true";
             list.set(i, updated);
@@ -1508,16 +1747,22 @@ final class FieldsPanel extends JPanel {
     }
 
     private String uniqueFieldName(String apiKey, String direction) {
+        return uniqueFieldName(apiKey, direction, "");
+    }
+
+    /** 生成不冲突的字段路径；parent 非空时生成它的子字段（a[] -> a[].newField） */
+    private String uniqueFieldName(String apiKey, String direction, String parent) {
         Set<String> used = new HashSet<>();
-        for (String[] row : rows) {
+        for (String[] row : snapshotRows()) {
             if (row[0].equals(apiKey) && direction.equalsIgnoreCase(row[1])) {
                 used.add(row[2]);
             }
         }
-        String name = "newField";
+        String base = parent.isEmpty() ? "newField" : parent + ".newField";
+        String name = base;
         int n = 1;
         while (used.contains(name)) {
-            name = "newField" + (++n);
+            name = base + (++n);
         }
         return name;
     }
@@ -1713,6 +1958,9 @@ final class FieldsPanel extends JPanel {
         rows = new ArrayList<>();
         deletedRows.clear();
         collapsedFields.clear();
+        // 换目标或重扫后行已重建，旧快照不再有意义
+        undoStack.clear();
+        updateUndoButtons();
         loading = true;
         model.setRowCount(0);
         for (String[] r : all) {
@@ -1763,12 +2011,55 @@ final class FieldsPanel extends JPanel {
             if (loading) {
                 return;
             }
+            // 逐个写树序会触发单元格更新，排序器此时仍在用旧的视图映射换算当前选中行会抛 NPE，
+            // 先记住选中行、清空选中，重建并重新过滤后再按原字段选回去
+            String keepRequest = selectedRowKey(requestTable);
+            String keepResponse = selectedRowKey(responseTable);
+            requestTable.clearSelection();
+            responseTable.clearSelection();
+            resetStaleLead(requestTable);
+            resetStaleLead(responseTable);
             rebuildTreeMeta();
             // 树序变了要重新过滤排序，否则新增行会停在表格末尾
             refreshFilters();
+            selectRowKey(requestTable, keepRequest);
+            selectRowKey(responseTable, keepResponse);
             requestTable.repaint();
             responseTable.repaint();
         });
+    }
+
+    /** 选中行的稳定标识：接口|方向|字段路径，用于树序重建前后保持选中 */
+    private String selectedRowKey(JTable table) {
+        int viewRow = table.getSelectedRow();
+        if (viewRow < 0) {
+            return null;
+        }
+        int modelRow = table.convertRowIndexToModel(viewRow);
+        if (modelRow < 0 || modelRow >= rows.size()) {
+            return null;
+        }
+        String[] row = rows.get(modelRow);
+        String field = fieldAt(modelRow);
+        return field.isEmpty() ? null : row[0] + "|" + row[1] + "|" + field;
+    }
+
+    private void selectRowKey(JTable table, String key) {
+        if (key == null) {
+            return;
+        }
+        for (int i = 0; i < model.getRowCount() && i < rows.size(); i++) {
+            String[] row = rows.get(i);
+            String field = fieldAt(i);
+            if (field.isEmpty() || !key.equals(row[0] + "|" + row[1] + "|" + field)) {
+                continue;
+            }
+            int view = table.convertRowIndexToView(i);
+            if (view >= 0) {
+                table.setRowSelectionInterval(view, view);
+            }
+            return;
+        }
     }
 
     // ==================== 保存与生成 ====================
@@ -1846,7 +2137,7 @@ final class FieldsPanel extends JPanel {
                 try {
                     ScanAction.RunResult result = docsOnly
                             ? ScanAction.runDocs(project, src, dir)
-                            : ScanAction.runRaw(project, src, props.get("resolve"),
+                            : ScanAction.runRaw(project, src, resolveProp(props),
                                     props.get("only"), props.get("level"), dir);
                     ApplicationManager.getApplication().invokeLater(
                             () -> onRegenerated(dir, result, interactive));
@@ -1871,7 +2162,10 @@ final class FieldsPanel extends JPanel {
                             "生成文档失败（退出码 " + result.code() + "）"),
                     ScanAction.firstLines(result.output(), 8), NotificationType.ERROR);
         } else if (interactive) {
-            loadRows(dir);
+            // 用户可能在重生成期间切换了目标：只刷新仍是当前目标的那个目录
+            if (dir.equals(currentDir)) {
+                loadRows(dir);
+            }
             notifyUser(I18n.t("Saved and docs updated", "已保存并更新文档"),
                     I18n.t("Regenerated mappeek-api.md and mappeek-openapi.json.",
                             "已重新生成 mappeek-api.md 和 mappeek-openapi.json。"),
@@ -1930,7 +2224,7 @@ final class FieldsPanel extends JPanel {
                     String.valueOf(ex.getMessage()), NotificationType.ERROR);
             return;
         }
-        String resolve = props.get("resolve");
+        String resolve = resolveProp(props);
         if (resolve == null || resolve.isBlank()) {
             resolve = src;
         }
@@ -2026,6 +2320,9 @@ final class FieldsPanel extends JPanel {
         }
         LinkedHashMap<String, String> summaries = new LinkedHashMap<>();
         for (int i = 0; i < model.getRowCount(); i++) {
+            if (i >= rows.size()) {
+                break;
+            }
             Object title = model.getValueAt(i, 1);
             String text = title == null ? "" : title.toString().trim();
             if (!text.isEmpty()) {
@@ -2035,6 +2332,9 @@ final class FieldsPanel extends JPanel {
         List<String[]> out = new ArrayList<>();
         Set<String> visibleKeys = new HashSet<>();
         for (int i = 0; i < model.getRowCount(); i++) {
+            if (i >= rows.size()) {
+                break;
+            }
             String[] origin = rows.get(i);
             String field = fieldAt(i);
             if (field.isEmpty()) {
@@ -2055,7 +2355,8 @@ final class FieldsPanel extends JPanel {
                     summary == null ? "" : summary, "false",
                     origin.length > 9 ? origin[9] : "false",
                     origin.length > 10 ? origin[10] : endpointOf(origin[0]),
-                    origin.length > 11 ? origin[11] : "false"}, origin));
+                    origin.length > 11 ? origin[11] : "false",
+                    origin.length > 12 ? origin[12] : ""}, origin));
             visibleKeys.add(origin[0] + "|" + origin[1] + "|" + field);
         }
         List<String[]> write = new ArrayList<>(out);
@@ -2066,7 +2367,7 @@ final class FieldsPanel extends JPanel {
                 continue; // 又被手动加回来了，删除标记失效
             }
             // 固定列之外的扩展列一并复制，避免删除标记行把未知列丢掉
-            String[] marker = Arrays.copyOf(deleted, Math.max(12, deleted.length));
+            String[] marker = Arrays.copyOf(deleted, Math.max(13, deleted.length));
             marker[8] = "true";
             write.add(marker);
             keepDeleted.add(marker);
@@ -2091,7 +2392,7 @@ final class FieldsPanel extends JPanel {
         }
     }
 
-    /** 把来源行里固定 12 列之外的扩展列追加到新行，保证保存流程不丢未知列 */
+    /** 把来源行里固定 13 列之外的扩展列追加到新行，保证保存流程不丢未知列 */
     private static String[] withExtras(String[] row, String[] origin) {
         if (origin == null || origin.length <= row.length) {
             return row;
@@ -2117,6 +2418,12 @@ final class FieldsPanel extends JPanel {
             // 缺少参数时由调用方提示
         }
         return map;
+    }
+
+    /** 解析范围：新版本核心写 resolveRoots（'|' 分隔），老目录只有 resolve 一个路径 */
+    private static String resolveProp(Map<String, String> props) {
+        String roots = props.get("resolveRoots");
+        return roots == null || roots.isBlank() ? props.get("resolve") : roots;
     }
 
     // ==================== 预览生成 ====================
@@ -2175,7 +2482,8 @@ final class FieldsPanel extends JPanel {
                     .computeIfAbsent(direction, k -> new Node());
             root.rootArray = Math.max(root.rootArray, rootArrayDepth(origin));
             root.insert(field, typeAt(i), desc == null ? "" : desc.toString().trim(),
-                    "true".equalsIgnoreCase(origin[4]));
+                    "true".equalsIgnoreCase(origin[4]),
+                    origin.length > 12 ? origin[12].trim() : "");
         }
         return data;
     }
@@ -2265,7 +2573,8 @@ final class FieldsPanel extends JPanel {
             Node root = sections.computeIfAbsent(displayOf(origin[0]) + " " + direction, k -> new Node());
             root.rootArray = Math.max(root.rootArray, rootArrayDepth(origin));
             root.insert(field, typeAt(i), desc == null ? "" : desc.toString().trim(),
-                    "true".equalsIgnoreCase(origin[4]));
+                    "true".equalsIgnoreCase(origin[4]),
+                    origin.length > 12 ? origin[12].trim() : "");
         }
         return sections;
     }
@@ -2322,20 +2631,29 @@ final class FieldsPanel extends JPanel {
             }
             return schemaObject(node, indent);
         }
-        // 类型与数组/对象判定和核心导出共用 SchemaRules，预览与文档不会再出现结构性分歧
-        String type = mappeek.SchemaRules.resolveType(false, 0, node.type);
+        // 类型判定与核心导出共用 SchemaRules；[] 只在外层统一包一层 array，避免 string 上挂 items
+        String type = mappeek.SchemaRules.resolveType(false, node.type);
         StringBuilder sb = new StringBuilder("{\n").append(pad(indent + 1))
                 .append(jsonStr("type")).append(": ").append(jsonStr(type));
-        if (node.array || "array".equals(type)) {
+        if ("array".equals(type)) {
             sb.append(",\n").append(pad(indent + 1)).append(jsonStr("items")).append(": {")
                     .append(jsonStr("type")).append(": ").append(jsonStr("string")).append('}');
+        }
+        // 非 body 来源（header/cookie/file/path/query）显式标注，避免被当成请求体字段
+        if (!node.in.isEmpty() && !"body".equals(node.in)) {
+            sb.append(",\n").append(pad(indent + 1)).append(jsonStr("x-in")).append(": ")
+                    .append(jsonStr(node.in));
         }
         if (!node.desc.isEmpty()) {
             sb.append(",\n").append(pad(indent + 1)).append(jsonStr("description")).append(": ")
                     .append(jsonStr(node.desc));
         }
         sb.append('\n').append(pad(indent)).append('}');
-        return sb.toString();
+        if (!node.array) {
+            return sb.toString();
+        }
+        return "{\n" + pad(indent + 1) + jsonStr("type") + ": " + jsonStr("array") + ",\n"
+                + pad(indent + 1) + jsonStr("items") + ": " + sb + "\n" + pad(indent) + "}";
     }
 
     private static String jsonStr(String value) {
@@ -2362,8 +2680,11 @@ final class FieldsPanel extends JPanel {
                 continue;
             }
             Object desc = model.getValueAt(i, 6);
+            // 文件参数在 Apifox 里是 file 类型，不能按 string 粘贴
+            String in = origin.length > 12 ? origin[12].trim() : "";
+            String apifoxType = "file".equalsIgnoreCase(in) ? "file" : typeAt(i);
             sb.append(FieldCsv.quote(field)).append(',')
-                    .append(typeAt(i)).append(',')
+                    .append(apifoxType).append(',')
                     .append("true".equalsIgnoreCase(origin[4]) ? "true" : "false").append(',')
                     .append(',')
                     .append(',')
@@ -2424,11 +2745,13 @@ final class FieldsPanel extends JPanel {
         Node wildcard;
         String type = "";
         String desc = "";
+        /** 字段来源（path/query/body/header/cookie/file），预览里用 x-in 标注，避免和 body 混淆 */
+        String in = "";
         boolean required;
         boolean array;
         int rootArray;
 
-        void insert(String path, String type, String desc, boolean required) {
+        void insert(String path, String type, String desc, boolean required, String in) {
             Node cur = this;
             for (String part : path.split("\\.")) {
                 boolean isArray = part.endsWith("[]");
@@ -2451,6 +2774,7 @@ final class FieldsPanel extends JPanel {
             cur.type = type;
             cur.desc = desc;
             cur.required = required;
+            cur.in = in == null ? "" : in;
         }
     }
 

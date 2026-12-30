@@ -39,7 +39,6 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -49,6 +48,9 @@ import java.util.regex.Pattern;
 public class ScanAction extends AnAction {
 
     private static final Pattern NUM = Pattern.compile("(\\d+)");
+
+    /** 核心进程最长执行时间：超大工程也远小于该值，超时视为异常并强杀，避免后台任务永久卡住 */
+    private static final long PROCESS_TIMEOUT_MINUTES = 30;
 
     public ScanAction() {
         getTemplatePresentation().setText(
@@ -112,7 +114,8 @@ public class ScanAction extends AnAction {
                 NotificationType.INFORMATION);
     }
 
-    private static final Map<Project, Path> PENDING = new ConcurrentHashMap<>();
+    private static final Map<Project, Path> PENDING =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
     static Path pendingDir(Project project) {
         return PENDING.get(project);
@@ -202,6 +205,8 @@ public class ScanAction extends AnAction {
         List<String> cmd = new ArrayList<>();
         cmd.add(javaExe);
         cmd.add("-Dfile.encoding=UTF-8");
+        // 大仓库解析需要比 JBR 默认更大的堆；显式设置避免扫描中途 OOM
+        cmd.add("-Xmx2g");
         cmd.add("-jar");
         cmd.add(jar.toString());
         cmd.add("--docs");
@@ -212,8 +217,46 @@ public class ScanAction extends AnAction {
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
         Process process = pb.start();
-        String output = readAll(process);
-        int code = process.waitFor();
+        return runProcess(process, outDir);
+    }
+
+    /**
+     * 运行核心进程并收集输出：读输出放到独立线程，主线程带超时等待，
+     * 避免核心异常挂起时 IDE 后台任务永久占用。
+     */
+    static RunResult runProcess(Process process, Path outDir) throws InterruptedException {
+        // 读取线程与主线程可能并发访问（join 超时时），必须用 StringBuffer 而不是 StringBuilder
+        StringBuffer buffer = new StringBuffer();
+        Thread reader = new Thread(() -> {
+            try {
+                buffer.append(readAll(process));
+            } catch (IOException ignored) {
+                // 进程被强制结束时流已关闭，属于预期情况
+            }
+        }, "mappeek-core-reader");
+        reader.setDaemon(true);
+        reader.start();
+        boolean finished;
+        try {
+            finished = process.waitFor(PROCESS_TIMEOUT_MINUTES, java.util.concurrent.TimeUnit.MINUTES);
+        } catch (InterruptedException ex) {
+            // 后台任务被取消时一并结束核心进程，避免留下孤儿进程
+            process.destroyForcibly();
+            throw ex;
+        }
+        if (!finished) {
+            process.destroyForcibly();
+            process.waitFor(10, java.util.concurrent.TimeUnit.SECONDS);
+        }
+        reader.join(finished ? 5000 : 2000);
+        int code = finished ? process.exitValue() : 124;
+        String output = buffer.toString();
+        if (!finished) {
+            output += System.lineSeparator() + I18n.t(
+                    "MapPeek core exceeded the " + PROCESS_TIMEOUT_MINUTES
+                            + "-minute limit and was terminated.",
+                    "MapPeek 核心执行超过 " + PROCESS_TIMEOUT_MINUTES + " 分钟，已强制终止。");
+        }
         return failedLog(outDir, new RunResult(code, output, outDir));
     }
 
@@ -223,18 +266,26 @@ public class ScanAction extends AnAction {
      */
     private static List<String> resolveRoots(Project project, String base) {
         java.util.LinkedHashSet<String> roots = new java.util.LinkedHashSet<>();
-        if (base != null && !base.isBlank()) {
-            roots.add(base);
+        // 核心写回的解析根可能是多个，用 '|' 分隔（路径本身不会包含该字符）
+        java.util.List<String> explicit = new java.util.ArrayList<>();
+        if (base != null) {
+            for (String part : base.split("\\|")) {
+                if (!part.isBlank()) {
+                    explicit.add(part.trim());
+                }
+            }
         }
+        roots.addAll(explicit);
+        String anchor = explicit.isEmpty() ? null : explicit.get(0);
         try {
             for (VirtualFile root : project.getService(ProjectRootManager.class).getContentRoots()) {
-                addResolveRoot(roots, root, base);
+                addResolveRoot(roots, root, anchor);
             }
             for (VirtualFile file : project.getService(FileEditorManager.class).getOpenFiles()) {
-                addResolveRoot(roots, file.isDirectory() ? file : file.getParent(), base);
+                addResolveRoot(roots, file.isDirectory() ? file : file.getParent(), anchor);
             }
         } catch (Throwable ignored) {
-            // 项目未初始化完整时保持项目根即可
+            // 项目未初始化完整时保持已有解析根即可
         }
         return new ArrayList<>(roots);
     }
@@ -280,6 +331,8 @@ public class ScanAction extends AnAction {
         List<String> cmd = new ArrayList<>();
         cmd.add(javaExe);
         cmd.add("-Dfile.encoding=UTF-8");
+        // 大仓库解析需要比 JBR 默认更大的堆；显式设置避免扫描中途 OOM
+        cmd.add("-Xmx2g");
         cmd.add("-jar");
         cmd.add(jar.toString());
         cmd.add("--src");
@@ -309,9 +362,7 @@ public class ScanAction extends AnAction {
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
         Process process = pb.start();
-        String output = readAll(process);
-        int code = process.waitFor();
-        return failedLog(outDir, new RunResult(code, output, outDir));
+        return runProcess(process, outDir);
     }
 
     record Target(String path, String root, String only, String label) {
@@ -409,19 +460,17 @@ public class ScanAction extends AnAction {
                 return found;
             }
         }
-        // 方式3：回退到开发环境的构建产物
-        try {
-            Path userDir = Paths.get(System.getProperty("user.dir", "."));
-            Path distJar = userDir.resolve("dist").resolve("mappeek-idea").resolve("lib").resolve("mappeek.jar");
-            if (Files.isRegularFile(distJar)) {
-                return distJar;
+        // 方式3：仅允许开发环境显式指定（MAPPEEK_JAR），不再从 user.dir 自动执行相对路径的 jar
+        String explicit = System.getenv("MAPPEEK_JAR");
+        if (explicit != null && !explicit.isBlank()) {
+            try {
+                Path jar = Paths.get(explicit);
+                if (Files.isRegularFile(jar)) {
+                    return jar;
+                }
+            } catch (Throwable ignored) {
+                // 环境变量非法时忽略
             }
-            Path buildJar = userDir.resolve("..").resolve("mappeek-core").resolve("target").resolve("mappeek.jar");
-            if (Files.isRegularFile(buildJar)) {
-                return buildJar;
-            }
-        } catch (Throwable ignored) {
-            // 忽略
         }
         return null;
     }

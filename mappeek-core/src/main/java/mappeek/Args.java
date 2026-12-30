@@ -36,6 +36,10 @@ final class Args {
     boolean jsonOutput;
     /** 额外识别为接口标题的注解，格式 注解名#成员名，例如 com.foo.DocApi#name */
     List<String[]> titleAnnotations = new ArrayList<>();
+    /** --verify 的 CI 门禁：最低召回率（百分比），未达标时返回非 0 退出码 */
+    Double minRecall;
+    /** --verify 的 CI 门禁：最高字段名错误率（百分比），超限时返回非 0 退出码 */
+    Double maxWrong;
 
     /**
      * 解析命令行；返回 null 表示用户请求帮助（-h/--help），由调用方打印用法。
@@ -50,6 +54,8 @@ final class Args {
                 case "--mapper" -> r.mapperDirs.add(Paths.get(next(argv, ++i, k)));
                 case "--out" -> r.outDir = Paths.get(next(argv, ++i, k));
                 case "--verify" -> r.verifyFile = Paths.get(next(argv, ++i, k));
+                case "--min-recall" -> r.minRecall = parsePercent(next(argv, ++i, k), k);
+                case "--max-wrong" -> r.maxWrong = parsePercent(next(argv, ++i, k), k);
                 case "--only" -> r.only = next(argv, ++i, k);
                 case "--format" -> r.format = next(argv, ++i, k);
                 case "--overrides" -> r.overrides = Paths.get(next(argv, ++i, k));
@@ -62,10 +68,11 @@ final class Args {
                 case "-h", "--help" -> {
                     return null;
                 }
-                default -> System.out.println("忽略未知参数: " + k);
+                default -> System.err.println("忽略未知参数: " + k);
             }
         }
-        if (r.resolveDirs.isEmpty()) {
+        // --docs/--version 不要求 --src，避免把 null 塞进解析目录列表
+        if (r.resolveDirs.isEmpty() && r.srcDir != null) {
             r.resolveDirs.add(r.srcDir);
         }
         if (r.mapperDirs.isEmpty()) {
@@ -95,8 +102,22 @@ final class Args {
         return out;
     }
 
+    /** 解析百分比阈值，允许写 75 或 75.5；无法解析时按参数错误抛出 */
+    static Double parsePercent(String raw, String key) {
+        try {
+            double value = Double.parseDouble(raw.trim());
+            if (value < 0 || value > 100) {
+                throw new IllegalArgumentException("参数 " + key + " 需在 0-100 之间: " + raw);
+            }
+            return value;
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("参数 " + key + " 需要数字: " + raw);
+        }
+    }
+
     static String next(String[] argv, int i, String key) {
-        if (i >= argv.length) {
+        // 下一个 token 已经是另一个参数时按“缺取值”处理，避免把 --out 之类误当成路径
+        if (i >= argv.length || argv[i].startsWith("--")) {
             throw new IllegalArgumentException("参数 " + key + " 缺少取值");
         }
         return argv[i];

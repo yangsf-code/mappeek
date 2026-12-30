@@ -2,6 +2,7 @@ package mappeek;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 
 /**
@@ -12,7 +13,13 @@ import java.util.List;
 final class ApiModel {
     String key;
     String httpMethod;
+    /** 一个方法可同时声明多个 HTTP 方法，例如 @RequestMapping(method = {GET, POST}) */
+    List<String> httpMethods = new ArrayList<>();
+    /** Mapping 上的 params/headers/consumes/produces 条件，用于避免把可共存的映射误判为冲突 */
+    String mappingConditions = "";
     String path;
+    /** 同一方法声明的其余路径（@RequestMapping({"/a","/b"})），OpenAPI 要逐个导出 */
+    List<String> extraPaths = new ArrayList<>();
     String role;
     String summary;
     /** 接口长描述：@Operation(description) / @ApiOperation(notes) / JavaDoc 正文 */
@@ -38,4 +45,31 @@ final class ApiModel {
     LinkedHashMap<String, FieldModel> deletedRequestFields = new LinkedHashMap<>();
     LinkedHashMap<String, FieldModel> deletedResponseFields = new LinkedHashMap<>();
     List<String> notes = new ArrayList<>();
+
+    /** 实际要导出的 HTTP 方法：多方法声明优先，否则回落到单一方法；空值按 GET 兜底 */
+    List<String> effectiveHttpMethods() {
+        if (httpMethods != null && !httpMethods.isEmpty()) {
+            return httpMethods;
+        }
+        return List.of(httpMethod == null || httpMethod.isBlank() ? "GET" : httpMethod);
+    }
+
+    /** 该接口需要导出的全部路径：主路径在前，其余按声明顺序，去重且跳过空值 */
+    List<String> allPaths() {
+        LinkedHashSet<String> all = new LinkedHashSet<>();
+        if (path != null && !path.isBlank()) {
+            all.add(path);
+        }
+        if (extraPaths != null) {
+            for (String extra : extraPaths) {
+                if (extra != null && !extra.isBlank()) {
+                    all.add(extra);
+                }
+            }
+        }
+        if (all.isEmpty()) {
+            all.add("/");
+        }
+        return new ArrayList<>(all);
+    }
 }

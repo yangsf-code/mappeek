@@ -28,12 +28,13 @@ import java.util.Set;
  */
 public final class MapPeek {
 
-    static final String VERSION = "0.1.6";
+    static final String VERSION = "0.1.7";
 
-    /** 退出码约定：0 成功，2 参数/IO 错误，3 源码输入不存在；IDE 插件据此判断成败 */
+    /** 退出码约定：0 成功，2 参数/IO 错误，3 源码输入不存在，4 校验门禁未通过；IDE 插件据此判断成败 */
     static final int EXIT_OK = 0;
     static final int EXIT_ERROR = 2;
     static final int EXIT_INPUT = 3;
+    static final int EXIT_VERIFY = 4;
 
     /** --format 支持的取值，用于校验用户输入 */
     static final Set<String> KNOWN_FORMATS = Set.of("json", "openapi", "md", "dto", "report", "all");
@@ -50,25 +51,52 @@ public final class MapPeek {
             "ok", "success", "result", "of", "singletonMap", "unmodifiableMap", "wrap", "build", "response");
 
     public static void main(String[] args) {
+        // --json 由原始参数判定：失败时也要输出结构化错误对象，供 CI / IDE 直接解析
+        boolean json = hasFlag(args, "--json");
         try {
-            execute(args);
+            execute(args, json);
         } catch (Throwable ex) {
+            // 大仓库解析可能耗尽堆内存：给出可操作的提示，而不是只打印 Java 默认信息
+            if (ex instanceof OutOfMemoryError) {
+                fail(json, EXIT_ERROR, "扫描耗尽 JVM 堆内存，请缩小 --src 范围，或通过 -Xmx 增大堆内存后重试");
+                return;
+            }
             // 兜底：未预期异常也走统一的错误输出与退出码，IDE 侧不会拿到 0 或裸栈
             String message = ex.getMessage() == null ? ex.toString() : ex.getMessage();
-            System.err.println("错误: " + message);
             if (System.getenv("MAPPEEK_DEBUG") != null) {
                 ex.printStackTrace();
             }
-            System.exit(EXIT_ERROR);
+            fail(json, EXIT_ERROR, message);
         }
     }
 
-    private static void execute(String[] args) throws Exception {
-        Args a = Args.parse(args);
+    static boolean hasFlag(String[] argv, String flag) {
+        for (String arg : argv) {
+            if (flag.equals(arg)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 统一失败出口：人类可读错误写 stderr；--json 时额外输出一行结构化错误对象，
+     * 集成方无需解析 stderr 就能区分失败原因与退出码。
+     */
+    static void fail(boolean json, int code, String message) {
+        System.err.println("错误: " + message);
+        if (json) {
+            System.out.println("{\"ok\":false,\"code\":" + code + ",\"error\":\""
+                    + jsonEscape(message) + "\"}");
+        }
+        System.exit(code);
+    }
+
+    private static void execute(String[] argv, boolean json) throws Exception {
+        Args a = Args.parse(argv);
         if (a == null) {
-            System.err.println("错误: 无法识别的参数，请检查命令");
+            // -h/--help 是正常请求，打印用法后按成功退出
             printUsage();
-            System.exit(EXIT_ERROR);
             return;
         }
         if (a.version) {
@@ -77,7 +105,19 @@ public final class MapPeek {
             return;
         }
         if (a.verifyFile != null) {
-            new Reporter(a.outDir, Set.of()).verify(a.verifyFile);
+            if (!Files.isRegularFile(a.verifyFile)) {
+                fail(json, EXIT_INPUT, "找不到校验文件 " + a.verifyFile);
+                return;
+            }
+            Reporter.VerifyResult result = new Reporter(a.outDir, Set.of())
+                    .verify(a.verifyFile, a.minRecall, a.maxWrong, json);
+            if (json) {
+                printVerifyJson(a.outDir, result);
+            }
+            if (!result.passed()) {
+                // 门禁未通过用独立退出码，CI 可据此阻断流水线
+                System.exit(EXIT_VERIFY);
+            }
             return;
         }
         Set<String> formats = parseFormats(a.format);
@@ -97,14 +137,13 @@ public final class MapPeek {
                     System.out.println("已按最新编辑结果重生成文档: " + a.outDir);
                 }
             } catch (IOException ex) {
-                failWithLockAwareMessage(ex);
+                fail(json, EXIT_ERROR, ioMessage(ex));
             }
             return;
         }
         if (a.srcDir == null || !Files.exists(a.srcDir)) {
-            System.err.println("错误: --src 必须是存在的目录或 .java 文件");
             printUsage();
-            System.exit(EXIT_INPUT);
+            fail(json, EXIT_INPUT, "--src 必须是存在的目录或 .java 文件");
             return;
         }
         try (AutoCloseable ignored = lockOutDir(a.outDir)) {
@@ -119,20 +158,19 @@ public final class MapPeek {
             writeTargetMeta(a);
             if (a.jsonOutput) {
                 printJson(a.outDir, "scan", report.apis.size(), countFields(report),
-                        report.parseFailures, report.diagnostics.size());
+                        report.parseFailures, report.diagnostics.size(), report.diagnostics);
             } else {
                 report.printConsole(a.outDir);
                 printExported(a.outDir, formats);
             }
         } catch (IOException ex) {
-            failWithLockAwareMessage(ex);
+            fail(json, EXIT_ERROR, ioMessage(ex));
         }
     }
 
-    /** 写入冲突或普通 IO 失败统一按错误输出并返回退出码 2，IDE 侧据退出码提示 */
-    static void failWithLockAwareMessage(IOException ex) {
-        System.out.println("错误: " + (ex.getMessage() == null ? ex.toString() : ex.getMessage()));
-        System.exit(2);
+    /** IOException 的 message 可能为空，统一兜底成异常类名，避免输出 "错误: null" */
+    static String ioMessage(IOException ex) {
+        return ex.getMessage() == null ? ex.toString() : ex.getMessage();
     }
 
     /**
@@ -195,14 +233,32 @@ public final class MapPeek {
     static void writeTargetMeta(Args a) throws IOException {
         Path resolve = a.resolveDirs.isEmpty() || a.resolveDirs.get(0) == null
                 ? a.srcDir : a.resolveDirs.get(0);
+        List<Path> roots = a.resolveDirs.isEmpty()
+                ? (a.srcDir == null ? List.of() : List.of(a.srcDir)) : a.resolveDirs;
         StringBuilder sb = new StringBuilder();
         sb.append("src=").append(targetPath(a.srcDir)).append('\n');
         sb.append("resolve=").append(targetPath(resolve)).append('\n');
+        // 多解析根用 '|' 分隔（路径本身不会包含该字符），避免 IDE 二次扫描只带回第一个根
+        sb.append("resolveRoots=").append(targetPathList(roots)).append('\n');
         sb.append("only=").append(a.only == null ? "" : a.only).append('\n');
         sb.append("level=").append(a.level == null ? "" : a.level).append('\n');
         sb.append("format=").append(a.format == null ? "" : a.format).append('\n');
         sb.append("toolVersion=").append(VERSION).append('\n');
         writeAtomic(a.outDir.resolve("mappeek-target.properties"), sb.toString());
+    }
+
+    private static String targetPathList(List<Path> paths) {
+        StringBuilder sb = new StringBuilder();
+        for (Path p : paths) {
+            if (p == null) {
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append('|');
+            }
+            sb.append(targetPath(p));
+        }
+        return sb.toString();
     }
 
     private static String targetPath(Path path) {
@@ -213,9 +269,70 @@ public final class MapPeek {
     /** 机器可读的一行结果；带解析失败与诊断条数，CI 不必再解析退出码之外的产物 */
     static void printJson(Path outDir, String mode, int apis, int fields,
                           int parseFailures, int diagnostics) {
-        System.out.println("{\"ok\":true,\"mode\":\"" + mode + "\",\"out\":\""
-                + targetPath(outDir) + "\",\"apis\":" + apis + ",\"fields\":" + fields
-                + ",\"parseFailures\":" + parseFailures + ",\"diagnostics\":" + diagnostics + "}");
+        printJson(outDir, mode, apis, fields, parseFailures, diagnostics, null);
+    }
+
+    /** 带诊断明细的版本：最多输出 20 条，第三方 IDE 可直接展示失败原因，无需解析中文报告 */
+    static void printJson(Path outDir, String mode, int apis, int fields,
+                          int parseFailures, int diagnostics, List<String> detail) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\"ok\":true,\"mode\":\"").append(jsonEscape(mode)).append("\",\"out\":\"")
+                .append(jsonEscape(targetPath(outDir))).append("\",\"apis\":").append(apis)
+                .append(",\"fields\":").append(fields)
+                .append(",\"parseFailures\":").append(parseFailures)
+                .append(",\"diagnostics\":").append(diagnostics);
+        if (detail != null && !detail.isEmpty()) {
+            int limit = Math.min(20, detail.size());
+            sb.append(",\"diagnosticList\":[");
+            for (int i = 0; i < limit; i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                sb.append('"').append(jsonEscape(detail.get(i))).append('"');
+            }
+            sb.append(']');
+            if (detail.size() > limit) {
+                sb.append(",\"diagnosticsOmitted\":").append(detail.size() - limit);
+            }
+        }
+        sb.append('}');
+        System.out.println(sb);
+    }
+
+    /** --json 下的校验结果：召回率 / 错误率 / 是否过门禁，CI 直接按 passed 与退出码判断 */
+    static void printVerifyJson(Path outDir, Reporter.VerifyResult result) {
+        System.out.println("{\"ok\":true,\"mode\":\"verify\",\"out\":\""
+                + jsonEscape(targetPath(outDir)) + "\",\"recall\":"
+                + String.format(java.util.Locale.ROOT, "%.1f", result.recall())
+                + ",\"wrongRate\":"
+                + String.format(java.util.Locale.ROOT, "%.1f", result.wrongRate())
+                + ",\"passed\":" + result.passed() + "}");
+    }
+
+    /** JSON 字符串转义：输出目录可能包含引号或反斜杠，直接拼接会破坏机器可读结果 */
+    static String jsonEscape(String text) {
+        if (text == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(text.length() + 8);
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            switch (c) {
+                case '"' -> sb.append("\\\"");
+                case '\\' -> sb.append("\\\\");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    if (c < 0x20) {
+                        sb.append(String.format(java.util.Locale.ROOT, "\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                }
+            }
+        }
+        return sb.toString();
     }
 
     static int countFields(Report report) {
@@ -284,6 +401,11 @@ public final class MapPeek {
             String line = stripBom(lines.get(i));
             List<String> cols = Reporter.parseCsvLine(line);
             if (cols.size() < 7) {
+                // 坏行静默丢弃会让用户以为人工修改没生效，这里记入诊断并即时提示
+                String warning = "mappeek-edit.csv 第 " + (i + 1) + " 行列数不足（"
+                        + cols.size() + "），已跳过";
+                out.warnings.add(warning);
+                System.err.println("警告: " + warning);
                 continue;
             }
             String apiKey = cell(cols, header, "apiKey", 0).trim();
@@ -311,6 +433,10 @@ public final class MapPeek {
             if (!summary.isEmpty()) {
                 // 同一接口的标题会重复出现在每行，取第一行非空值（IDE 保存时会把所有行同步成一致）
                 out.summaries.putIfAbsent(apiKey, summary);
+            }
+            String paramIn = normalizeParamIn(cell(cols, header, "in", 12));
+            if (paramIn != null) {
+                out.paramIns.put(fieldKey, paramIn);
             }
             // endpointEdited=true 表示接口的方法+路径被人工改过，扫描时以人工值为准
             if ("true".equalsIgnoreCase(cell(cols, header, "endpointEdited", 11).trim())) {
@@ -353,6 +479,65 @@ public final class MapPeek {
         return i >= 0 && i < cols.size() ? cols.get(i) : "";
     }
 
+    /** 旧版 apiKey 不含参数签名；新版形如 Class#method(Type1,Type2) */
+    static String legacyApiKey(String apiKey) {
+        if (apiKey == null) {
+            return "";
+        }
+        int hash = apiKey.indexOf('#');
+        int paren = apiKey.indexOf('(', hash < 0 ? 0 : hash);
+        return paren < 0 ? apiKey : apiKey.substring(0, paren);
+    }
+
+    /**
+     * 旧 CSV 的 apiKey -> 新 apiKey。只在旧写法唯一对应一个接口时改写；
+     * 重载造成的歧义保持原样（下次保存会按新格式重写表格），避免把人工内容张冠李戴。
+     */
+    static Map<String, String> legacyKeyRemap(List<ApiModel> apis) {
+        Map<String, List<ApiModel>> byLegacy = new LinkedHashMap<>();
+        Set<String> current = new LinkedHashSet<>();
+        for (ApiModel api : apis) {
+            current.add(api.key);
+            byLegacy.computeIfAbsent(legacyApiKey(api.key), k -> new ArrayList<>()).add(api);
+        }
+        Map<String, String> remap = new LinkedHashMap<>();
+        for (Map.Entry<String, List<ApiModel>> e : byLegacy.entrySet()) {
+            if (!current.contains(e.getKey()) && e.getValue().size() == 1) {
+                remap.put(e.getKey(), e.getValue().get(0).key);
+            }
+        }
+        return remap;
+    }
+
+    /** 把 key 首段的 apiKey 换成新写法；key 可能是 apiKey 或 apiKey|direction|field */
+    static String remapApiKey(String key, Map<String, String> remap) {
+        if (remap.isEmpty() || key == null) {
+            return key;
+        }
+        int bar = key.indexOf('|');
+        String head = bar < 0 ? key : key.substring(0, bar);
+        String mapped = remap.get(head);
+        return mapped == null ? key : mapped + (bar < 0 ? "" : key.substring(bar));
+    }
+
+    static <V> void remapKeys(Map<String, V> map, Map<String, String> remap) {
+        if (remap.isEmpty() || map.isEmpty()) {
+            return;
+        }
+        Map<String, V> copy = new LinkedHashMap<>(map);
+        map.clear();
+        copy.forEach((key, value) -> map.put(remapApiKey(key, remap), value));
+    }
+
+    static void remapKeys(Set<String> set, Map<String, String> remap) {
+        if (remap.isEmpty() || set.isEmpty()) {
+            return;
+        }
+        Set<String> copy = new LinkedHashSet<>(set);
+        set.clear();
+        copy.forEach(key -> set.add(remapApiKey(key, remap)));
+    }
+
     /** 人工填写的说明、标题与增删优先于静态分析结果 */
     static void applyOverrides(Report report, Overrides overrides) {
         applyOverrides(report, overrides, false);
@@ -363,6 +548,10 @@ public final class MapPeek {
      * 避免上一次误归属/结构变更留下的旧行被当成人工字段补回来。
      */
     static void applyOverrides(Report report, Overrides overrides, boolean prune) {
+        // 解析 CSV 时发现的问题先并入诊断，即使没有任何可回填内容也要让用户看到
+        report.diagnostics.addAll(overrides.warnings);
+        // 老版本 CSV 的 apiKey 不含参数签名：能唯一对应时先迁移，避免升级后人工说明整体失效
+        overrides.remapApiKeys(legacyKeyRemap(report.apis));
         if (overrides.isEmpty()) {
             return;
         }
@@ -406,7 +595,12 @@ public final class MapPeek {
             path = "/" + path;
         }
         api.httpMethod = method;
+        // 人工改了方法后以人工值为准，丢掉扫描出来的多方法声明，避免又导出其它方法
+        api.httpMethods = method.isEmpty() ? new java.util.ArrayList<>()
+                : new java.util.ArrayList<>(java.util.List.of(method));
         api.path = path.replaceAll("//+", "/");
+        // 人工指定端点后其余自动路径失效，否则改了一个端点还会导出其它旧路径
+        api.extraPaths.clear();
         api.endpointEdited = true;
     }
 
@@ -499,6 +693,7 @@ public final class MapPeek {
             field.confidence = manual.confidence.isEmpty() ? "manual" : manual.confidence;
             field.required = manual.required;
             field.origin = "manual";
+            field.paramIn = overrides.paramIns.get(prefix + manual.name);
             field.file = "mappeek-edit.csv";
             field.line = 0;
             fields.put(field.name, field);
@@ -549,6 +744,24 @@ public final class MapPeek {
             field.type = type;
             field.format = null;
         }
+        String paramIn = overrides.paramIns.get(key);
+        if (paramIn != null) {
+            field.paramIn = paramIn;
+        }
+    }
+
+    /** 入参来源只接受 OpenAPI 认识的取值，其它内容当作未指定 */
+    static String normalizeParamIn(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String value = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        if ("path".equals(value) || "query".equals(value) || "body".equals(value)
+                || "header".equals(value) || "cookie".equals(value) || "file".equals(value)
+                || "form".equals(value)) {
+            return value;
+        }
+        return null;
     }
 
     /** 把 Java / 数据库常见类型归一成 JSON Schema 类型，规则与插件共用 TextRules */
@@ -577,6 +790,9 @@ public final class MapPeek {
         System.out.println("              例如 com.foo.DocApi#name,com.foo.Doc#value");
         System.out.println("  --level    可选，被扫描项目的 Java 语言级别，支持 8/11/17/21，默认 17");
         System.out.println("  --verify   可选，对比人工填写的 groundtruth，计算召回率与错误率");
+        System.out.println("  --min-recall 可选，配合 --verify：召回率低于该值（百分比）时退出码 4，用于 CI 门禁");
+        System.out.println("  --max-wrong  可选，配合 --verify：字段名错误率高于该值（百分比）时退出码 4");
+        System.out.println("  --json     可选，只输出一行机器可读 JSON，失败时输出 {\"ok\":false,\"code\":..,\"error\":..}");
         System.out.println("  --version  可选，只打印版本号后退出，供 IDE 插件校验核心 jar 版本");
     }
 

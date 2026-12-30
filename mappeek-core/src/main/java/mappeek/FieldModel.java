@@ -8,6 +8,8 @@ package mappeek;
 final class FieldModel {
     String name;
     String origin;
+    /** 入参来源：path/query 等显式声明；null 表示按所在 HTTP 方法兜底（body 或 query） */
+    String paramIn;
     String file;
     String via;
     int line;
